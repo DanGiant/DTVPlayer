@@ -1,9 +1,38 @@
+# Build / package outputs
 build/
+dist/
 *.o
 *.dSYM/
+*.ipa
+*.app
+
+# macOS
 .DS_Store
 *.ts
+
+# Vendor local FFmpeg install (rebuilt by Makefile)
+vendor/ffmpeg-prefix/
+
+# Xcode — keep project.pbxproj + shared schemes; ignore user/local junk
+DerivedData/
+*.moved-aside
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+*.xccheckout
+*.xcscmblueprint
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
 xcuserdata/
 *.xcuserstate
-DerivedData/
-vendor/ffmpeg-prefix/
+*.xcuserdatad/
+timeline.xctimeline
+playground.xcworkspace
+.swiftpm/
+*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/

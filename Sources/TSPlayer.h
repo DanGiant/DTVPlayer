@@ -1,0 +1,40 @@
+#import <Foundation/Foundation.h>
+#import "Channel.h"
+#import "DeviceManager.h"
+#import "VideoView.h"
+#import "DTVLog.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+@class TSPlayer;
+
+@protocol TSPlayerDelegate <NSObject>
+@optional
+- (void)player:(TSPlayer *)player didChangePlaying:(BOOL)playing;
+- (void)player:(TSPlayer *)player didFail:(NSError *)error;
+- (void)player:(TSPlayer *)player statusMessage:(NSString *)message;
+/// Console log. `level` == Developer lines are hidden when the UI is in user mode.
+- (void)player:(TSPlayer *)player didAppendLog:(NSString *)line level:(DTVLogLevel)level;
+@end
+
+@interface TSPlayer : NSObject
+
+@property (nonatomic, weak, nullable) id<TSPlayerDelegate> delegate;
+@property (nonatomic, weak, nullable) VideoView *videoView;
+@property (nonatomic, readonly, getter=isPlaying) BOOL playing;
+@property (nonatomic, strong, nullable, readonly) Channel *currentChannel;
+
+- (instancetype)initWithDeviceManager:(DeviceManager *)deviceManager;
+- (void)playChannel:(Channel *)channel;
+/// Blocking brief preview (call from a background queue). Stops after `seconds` or stop.
+/// Pass alreadyTuned:YES when the tuner is already on this frequency (e.g. mid-scan).
+- (void)previewChannel:(Channel *)channel
+              duration:(NSTimeInterval)seconds
+          alreadyTuned:(BOOL)alreadyTuned;
+/// Signal the decode loop to exit without waiting/clearing (safe from any thread).
+- (void)requestStop;
+- (void)stop;
+
+@end
+
+NS_ASSUME_NONNULL_END

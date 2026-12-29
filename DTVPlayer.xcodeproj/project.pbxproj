@@ -1,0 +1,416 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 60;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		1057E8B2E38E4A14819D866E /* TSPATParser.m in Sources */ = {isa = PBXBuildFile; fileRef = A078C061BAE141929186A940 /* TSPATParser.m */; };
+		18A5702822D346F28E9C2771 /* CoreVideo.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 14DA8A608F0C45E9A9AECE79 /* CoreVideo.framework */; };
+		1DCB76473E34491AACAAA85E /* Channel.m in Sources */ = {isa = PBXBuildFile; fileRef = 9112A6C64AC44C6F8D5A93ED /* Channel.m */; };
+		301BC8ED8B0241338DBBBE02 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A3E537E3698F4E5EBC0BE34E /* Cocoa.framework */; };
+		3630148323F743AFAF601BD2 /* libdcdtv330.a in Frameworks */ = {isa = PBXBuildFile; fileRef = F5D1D11093604B11BEC50DBA /* libdcdtv330.a */; };
+		425A0384C7B6497D92AAF060 /* Frequencies.json in Resources */ = {isa = PBXBuildFile; fileRef = ED66DEAEE883467789400A4E /* Frequencies.json */; };
+		46C38D1DAD6E4DCF936D0AB8 /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 03CD7FCF51124F1EBB2BB980 /* CoreMedia.framework */; };
+		8772C1B0498B456AB523100E /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FA27D60CE7674FE4A553756B /* IOKit.framework */; };
+		8CCD9E8A038C46BD93B4A7B9 /* DeviceManager.m in Sources */ = {isa = PBXBuildFile; fileRef = 9D42D2A371944131941FFC65 /* DeviceManager.m */; };
+		9B9366626C6547CCB166EE5E /* TSPlayer.m in Sources */ = {isa = PBXBuildFile; fileRef = AB5EB677216444D5A6C23795 /* TSPlayer.m */; };
+		A1F2E3D4C5B6478901234567 /* FrequencyMux.m in Sources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F6A7489012345678 /* FrequencyMux.m */; };
+		A67B591E6C564FF0A0133EEE /* VideoView.m in Sources */ = {isa = PBXBuildFile; fileRef = 7DA9F323530D4432BC9DB8E1 /* VideoView.m */; };
+		BB2BBF6568CA4D83A3410817 /* ChannelStore.m in Sources */ = {isa = PBXBuildFile; fileRef = F63802E52CB14BB3A32ADF35 /* ChannelStore.m */; };
+		C51BDCB5681F411093BDF47E /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AD445C7C5DCC46868F0492A8 /* AudioToolbox.framework */; };
+		C56638F0565E45D49E245107 /* CoreFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E2C13DD1487945659C646227 /* CoreFoundation.framework */; };
+		E11E7BE0A4834D818835A66C /* ChannelScanner.m in Sources */ = {isa = PBXBuildFile; fileRef = 543D49493D8B4580873DC5ED /* ChannelScanner.m */; };
+		E7BF071C4DC14826AC6A9619 /* AppDelegate.m in Sources */ = {isa = PBXBuildFile; fileRef = BA4474371ACB4EDEB8094783 /* AppDelegate.m */; };
+		EA791685E194448C8BC009BE /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = CA6737612C104420815D0028 /* main.m */; };
+		F0584F77FA8146B4805C4D4E /* MainViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = BD56BAD0A61A424ABDC10B8B /* MainViewController.m */; };
+		F2FDDFD636BA4A9186736F73 /* dvb-usb-dcdtv330-01.fw in Resources */ = {isa = PBXBuildFile; fileRef = 131D34B1764E4AA5AA6ECE90 /* dvb-usb-dcdtv330-01.fw */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		00CF1AEE4D96498BB84C2226 /* ChannelScanner.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ChannelScanner.h; sourceTree = "<group>"; };
+		03CD7FCF51124F1EBB2BB980 /* CoreMedia.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreMedia.framework; path = System/Library/Frameworks/CoreMedia.framework; sourceTree = SDKROOT; };
+		131D34B1764E4AA5AA6ECE90 /* dvb-usb-dcdtv330-01.fw */ = {isa = PBXFileReference; lastKnownFileType = file; path = "dvb-usb-dcdtv330-01.fw"; sourceTree = "<group>"; };
+		14DA8A608F0C45E9A9AECE79 /* CoreVideo.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreVideo.framework; path = System/Library/Frameworks/CoreVideo.framework; sourceTree = SDKROOT; };
+		2B091AF2AD8E421483BCE28C /* DTVPlayer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DTVPlayer.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		2DE5524FD80E41E78634C712 /* DeviceManager.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = DeviceManager.h; sourceTree = "<group>"; };
+		4B948B67ACAF4B0CB9236E9F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		543D49493D8B4580873DC5ED /* ChannelScanner.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ChannelScanner.m; sourceTree = "<group>"; };
+		595C152E3B81485FAC237FDB /* VideoView.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VideoView.h; sourceTree = "<group>"; };
+		67F70E14A0FA42968477F7C8 /* ChannelStore.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ChannelStore.h; sourceTree = "<group>"; };
+		6AEEBAE5322D4B9280957970 /* MainViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MainViewController.h; sourceTree = "<group>"; };
+		7DA9F323530D4432BC9DB8E1 /* VideoView.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = VideoView.m; sourceTree = "<group>"; };
+		8D894EDE91024089A38B9835 /* Channel.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Channel.h; sourceTree = "<group>"; };
+		9112A6C64AC44C6F8D5A93ED /* Channel.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Channel.m; sourceTree = "<group>"; };
+		9D42D2A371944131941FFC65 /* DeviceManager.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = DeviceManager.m; sourceTree = "<group>"; };
+		A078C061BAE141929186A940 /* TSPATParser.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = TSPATParser.m; sourceTree = "<group>"; };
+		A3E537E3698F4E5EBC0BE34E /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = System/Library/Frameworks/Cocoa.framework; sourceTree = SDKROOT; };
+		AB5EB677216444D5A6C23795 /* TSPlayer.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = TSPlayer.m; sourceTree = "<group>"; };
+		AD445C7C5DCC46868F0492A8 /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
+		B2C3D4E5F6A7489012345678 /* FrequencyMux.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FrequencyMux.m; sourceTree = "<group>"; };
+		B4D036B886B94258BA09B41A /* AppDelegate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AppDelegate.h; sourceTree = "<group>"; };
+		BA4474371ACB4EDEB8094783 /* AppDelegate.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = AppDelegate.m; sourceTree = "<group>"; };
+		BD56BAD0A61A424ABDC10B8B /* MainViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = MainViewController.m; sourceTree = "<group>"; };
+		C3D4E5F6A7B8490123456789 /* FrequencyMux.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FrequencyMux.h; sourceTree = "<group>"; };
+		CA6737612C104420815D0028 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
+		CBEEC35590B8447A8150A73F /* TSPATParser.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TSPATParser.h; sourceTree = "<group>"; };
+		D4E5F6A7B8C0491234567890 /* DTVLog.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = DTVLog.h; sourceTree = "<group>"; };
+		D96C4358F0AA4D46B4CBEACB /* TSPlayer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TSPlayer.h; sourceTree = "<group>"; };
+		E2C13DD1487945659C646227 /* CoreFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreFoundation.framework; path = System/Library/Frameworks/CoreFoundation.framework; sourceTree = SDKROOT; };
+		ED66DEAEE883467789400A4E /* Frequencies.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Frequencies.json; sourceTree = "<group>"; };
+		EDE9365D5EBF4F2B82124352 /* dcdtv330.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = dcdtv330.h; sourceTree = "<group>"; };
+		F5D1D11093604B11BEC50DBA /* libdcdtv330.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; name = libdcdtv330.a; path = "../dcdtv330-mac/build/libdcdtv330.a"; sourceTree = SOURCE_ROOT; };
+		F63802E52CB14BB3A32ADF35 /* ChannelStore.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ChannelStore.m; sourceTree = "<group>"; };
+		FA27D60CE7674FE4A553756B /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = System/Library/Frameworks/IOKit.framework; sourceTree = SDKROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		8CBF089F727E473090C954C5 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				301BC8ED8B0241338DBBBE02 /* Cocoa.framework in Frameworks */,
+				8772C1B0498B456AB523100E /* IOKit.framework in Frameworks */,
+				C56638F0565E45D49E245107 /* CoreFoundation.framework in Frameworks */,
+				C51BDCB5681F411093BDF47E /* AudioToolbox.framework in Frameworks */,
+				18A5702822D346F28E9C2771 /* CoreVideo.framework in Frameworks */,
+				46C38D1DAD6E4DCF936D0AB8 /* CoreMedia.framework in Frameworks */,
+				3630148323F743AFAF601BD2 /* libdcdtv330.a in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1B447B8D9E87418F816B287F /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				CA6737612C104420815D0028 /* main.m */,
+				B4D036B886B94258BA09B41A /* AppDelegate.h */,
+				BA4474371ACB4EDEB8094783 /* AppDelegate.m */,
+				6AEEBAE5322D4B9280957970 /* MainViewController.h */,
+				BD56BAD0A61A424ABDC10B8B /* MainViewController.m */,
+				2DE5524FD80E41E78634C712 /* DeviceManager.h */,
+				9D42D2A371944131941FFC65 /* DeviceManager.m */,
+				8D894EDE91024089A38B9835 /* Channel.h */,
+				9112A6C64AC44C6F8D5A93ED /* Channel.m */,
+				C3D4E5F6A7B8490123456789 /* FrequencyMux.h */,
+				B2C3D4E5F6A7489012345678 /* FrequencyMux.m */,
+				67F70E14A0FA42968477F7C8 /* ChannelStore.h */,
+				F63802E52CB14BB3A32ADF35 /* ChannelStore.m */,
+				00CF1AEE4D96498BB84C2226 /* ChannelScanner.h */,
+				543D49493D8B4580873DC5ED /* ChannelScanner.m */,
+				CBEEC35590B8447A8150A73F /* TSPATParser.h */,
+				A078C061BAE141929186A940 /* TSPATParser.m */,
+				595C152E3B81485FAC237FDB /* VideoView.h */,
+				7DA9F323530D4432BC9DB8E1 /* VideoView.m */,
+				D96C4358F0AA4D46B4CBEACB /* TSPlayer.h */,
+				AB5EB677216444D5A6C23795 /* TSPlayer.m */,
+				D4E5F6A7B8C0491234567890 /* DTVLog.h */,
+				EDE9365D5EBF4F2B82124352 /* dcdtv330.h */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		1EE08DC0FE494012AF4C6813 = {
+			isa = PBXGroup;
+			children = (
+				1B447B8D9E87418F816B287F /* Sources */,
+				5E9F68AC98F14A0B8925DB0E /* Resources */,
+				4B948B67ACAF4B0CB9236E9F /* Info.plist */,
+				742B8F5DF0AF4D56997ED24D /* Frameworks */,
+				D62111E708DF4B7B96F13884 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		5E9F68AC98F14A0B8925DB0E /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				ED66DEAEE883467789400A4E /* Frequencies.json */,
+				131D34B1764E4AA5AA6ECE90 /* dvb-usb-dcdtv330-01.fw */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		742B8F5DF0AF4D56997ED24D /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				F5D1D11093604B11BEC50DBA /* libdcdtv330.a */,
+				A3E537E3698F4E5EBC0BE34E /* Cocoa.framework */,
+				FA27D60CE7674FE4A553756B /* IOKit.framework */,
+				E2C13DD1487945659C646227 /* CoreFoundation.framework */,
+				AD445C7C5DCC46868F0492A8 /* AudioToolbox.framework */,
+				14DA8A608F0C45E9A9AECE79 /* CoreVideo.framework */,
+				03CD7FCF51124F1EBB2BB980 /* CoreMedia.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		D62111E708DF4B7B96F13884 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				2B091AF2AD8E421483BCE28C /* DTVPlayer.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		9CA8EF8BDBFC45FA8B6C22AD /* DTVPlayer */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B32DC9CDFEC74BA4A6D81F1F /* Build configuration list for PBXNativeTarget "DTVPlayer" */;
+			buildPhases = (
+				A1PREBUILD00DCDTV330001 /* Build libdcdtv330 */,
+				C927319412B449D2AF692DAF /* Sources */,
+				8CBF089F727E473090C954C5 /* Frameworks */,
+				91CF4BA30072414BB021BEEA /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DTVPlayer;
+			productName = DTVPlayer;
+			productReference = 2B091AF2AD8E421483BCE28C /* DTVPlayer.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		3F5D5DCC631B42C591544FC8 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					9CA8EF8BDBFC45FA8B6C22AD = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = 789237BC7D0342F6A6D8956C /* Build configuration list for PBXProject "DTVPlayer" */;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+				"zh-Hans",
+			);
+			mainGroup = 1EE08DC0FE494012AF4C6813;
+			productRefGroup = D62111E708DF4B7B96F13884 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				9CA8EF8BDBFC45FA8B6C22AD /* DTVPlayer */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		91CF4BA30072414BB021BEEA /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				425A0384C7B6497D92AAF060 /* Frequencies.json in Resources */,
+				F2FDDFD636BA4A9186736F73 /* dvb-usb-dcdtv330-01.fw in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		A1PREBUILD00DCDTV330001 /* Build libdcdtv330 */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build libdcdtv330";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(PROJECT_DIR)/../dcdtv330-mac/build/libdcdtv330.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nif [ ! -d \"${PROJECT_DIR}/../dcdtv330-mac\" ]; then\n  echo \"error: missing ../dcdtv330-mac\" >&2\n  exit 1\nfi\nmake -C \"${PROJECT_DIR}/../dcdtv330-mac\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C927319412B449D2AF692DAF /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EA791685E194448C8BC009BE /* main.m in Sources */,
+				E7BF071C4DC14826AC6A9619 /* AppDelegate.m in Sources */,
+				F0584F77FA8146B4805C4D4E /* MainViewController.m in Sources */,
+				8CCD9E8A038C46BD93B4A7B9 /* DeviceManager.m in Sources */,
+				1DCB76473E34491AACAAA85E /* Channel.m in Sources */,
+				A1F2E3D4C5B6478901234567 /* FrequencyMux.m in Sources */,
+				BB2BBF6568CA4D83A3410817 /* ChannelStore.m in Sources */,
+				E11E7BE0A4834D818835A66C /* ChannelScanner.m in Sources */,
+				1057E8B2E38E4A14819D866E /* TSPATParser.m in Sources */,
+				A67B591E6C564FF0A0133EEE /* VideoView.m in Sources */,
+				9B9366626C6547CCB166EE5E /* TSPlayer.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		354037EAE5B3495FB079B787 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/Sources",
+					"$(PROJECT_DIR)/../dcdtv330-mac/include",
+					/usr/local/include,
+					/opt/homebrew/include,
+				);
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					/usr/local/lib,
+					/opt/homebrew/lib,
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/../dcdtv330-mac/build",
+					/usr/local/lib,
+					/opt/homebrew/lib,
+				);
+				MACOSX_DEPLOYMENT_TARGET = 11.0;
+				OTHER_LDFLAGS = (
+					"-lavformat",
+					"-lavcodec",
+					"-lswscale",
+					"-lswresample",
+					"-lavutil",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dcdtv.DTVPlayer;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		9FA85046AA0A434DB02DD3E6 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				MACOSX_DEPLOYMENT_TARGET = 11.0;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		C76161A3EC7D4113A34EA400 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 11.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		E42FBAB3D5AC4A8E8F7B0F9D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/Sources",
+					"$(PROJECT_DIR)/../dcdtv330-mac/include",
+					/usr/local/include,
+					/opt/homebrew/include,
+				);
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					/usr/local/lib,
+					/opt/homebrew/lib,
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/../dcdtv330-mac/build",
+					/usr/local/lib,
+					/opt/homebrew/lib,
+				);
+				MACOSX_DEPLOYMENT_TARGET = 11.0;
+				OTHER_LDFLAGS = (
+					"-lavformat",
+					"-lavcodec",
+					"-lswscale",
+					"-lswresample",
+					"-lavutil",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.dcdtv.DTVPlayer;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		789237BC7D0342F6A6D8956C /* Build configuration list for PBXProject "DTVPlayer" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C76161A3EC7D4113A34EA400 /* Debug */,
+				9FA85046AA0A434DB02DD3E6 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B32DC9CDFEC74BA4A6D81F1F /* Build configuration list for PBXNativeTarget "DTVPlayer" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E42FBAB3D5AC4A8E8F7B0F9D /* Debug */,
+				354037EAE5B3495FB079B787 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 3F5D5DCC631B42C591544FC8 /* Project object */;
+}
