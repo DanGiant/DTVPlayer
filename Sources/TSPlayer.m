@@ -310,7 +310,9 @@ static int copy_aligned_ts(AVIOOpaque *o, uint8_t *out, int outSize,
         }
         return 0;
     }
-    if (sync > 0)
+    /* Count only ≥1 lost packet of phase error; sub-188 is normal USB
+     * buffer alignment and was inflating mosaic "demux" verdicts. */
+    if (sync >= 188)
         o->totalResyncs++;
 
     int usable = tmpLen - sync;
@@ -786,20 +788,35 @@ static void mosaic_scan_avs_start_codes(MosaicDiag *d, const uint8_t *data, int 
 static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t dReadErr,
                                 int dFrames) {
     /* Heuristic for the 1Hz line — demux vs decode vs mixed. */
-    BOOL demuxBad = (dResync >= 30) || (d->vPktCorrupt > 0 && d->vPktIn > 0 &&
+    BOOL demuxBad = (dResync >= 8) || (d->vPktCorrupt > 0 && d->vPktIn > 0 &&
                      d->vPktCorrupt * 10 >= d->vPktIn) || (dReadErr >= 10) ||
                     (d->ptsJump >= 3);
-    BOOL thinKey = (d->vPktIn >= 20 && d->vPktKey == 0 && d->avsB0 == 0 && d->avsB3 == 0);
+    /* Live join often sees only B6 until the next RAP — not a demux fault. */
+    BOOL waitingRap = (d->vPktIn >= 20 && d->vPktKey == 0 && d->avsB0 == 0 &&
+                       d->avsB3 == 0 && dFrames == 0);
     BOOL decodeBad = (d->sendFail + d->recvFail >= 3) ||
                      (d->frameOk > 0 && d->frameCorrupt * 4 >= d->frameOk) ||
                      (d->frameOk > 0 && d->frameErrFlags * 4 >= d->frameOk) ||
-                     (d->vPktIn >= 25 && dFrames == 0 && d->sendOk > 0);
+                     (d->vPktIn >= 25 && dFrames == 0 && d->sendOk > 0 && !waitingRap);
     if (demuxBad && decodeBad) return @"混合(demux+decode)";
-    if (demuxBad || thinKey) return @"偏demux(丢包/resync/无关键帧)";
+    if (demuxBad) return @"偏demux(丢包/resync)";
+    if (waitingRap) return @"等待关键帧/序列头";
     if (decodeBad) return @"偏decode(送包/坏帧)";
-    if (d->frameOk > 0 && d->frameCorrupt == 0 && d->vPktCorrupt == 0 && dResync < 10)
+    if (d->frameOk > 0 && d->frameCorrupt == 0 && d->vPktCorrupt == 0 && dResync < 3)
         return @"链路尚可(马赛克或来自码流/弱信号)";
     return @"观察中";
+}
+
+/** AVS/AVS+ random-access: sequence header B0 or I-picture B3. */
+static BOOL avs_es_has_rap(const uint8_t *data, int size) {
+    if (!data || size < 4) return NO;
+    int lim = size < 256 ? size : 256;
+    for (int i = 0; i + 3 < lim; i++) {
+        if (data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x01 &&
+            (data[i + 3] == 0xB0 || data[i + 3] == 0xB3))
+            return YES;
+    }
+    return NO;
 }
 
 - (int)drainVideoFrames:(AVCodecContext *)vctx
@@ -1498,20 +1515,39 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
         [self emitDevLog:@"广播模式：跳过视频解码与同频码率选流"];
     }
 
+    /* When scan already gave a video PID, never hot-switch to another program's ES.
+     * audioOnly also "pins" to no-video so demux never steals a TV picture. */
+    const BOOL pinVideoPid = (resolvedVideoPid > 0);
+    const BOOL forbidVideo = audioOnly;
+
     /*
-     * Until the first decoded frame, keep EVERY stream demuxed.
-     * DTMB often leaves codec_type/codec_id unknown — discarding those as
-     * "non-video" starved demux (USB flowing, demux包≈0).
+     * Pinned V/A: discard other PIDs early (less demux noise). When video PID
+     * is still unknown, keep every stream until the first frame — discarding
+     * untyped ES used to starve demux (USB flowing, demux包≈0).
      */
     {
-        for (unsigned i = 0; i < fmt->nb_streams; i++)
-            fmt->streams[i]->discard = AVDISCARD_DEFAULT;
-        if (vindex < 0 && aindex < 0)
-            [self emitDevLog:@"未选中音视频流，保留全部流以免 demux 卡死"];
-        else
+        BOOL pinEarly = (pinVideoPid || audioOnly) &&
+                        (vindex >= 0 || audioOnly) && aindex >= 0;
+        if (pinEarly) {
+            for (unsigned i = 0; i < fmt->nb_streams; i++) {
+                if ((int)i == vindex || (int)i == aindex)
+                    fmt->streams[i]->discard = AVDISCARD_DEFAULT;
+                else
+                    fmt->streams[i]->discard = AVDISCARD_ALL;
+            }
             [self emitDevLog:[NSString stringWithFormat:
-                              @"选流后出帧前保留全部 %u 路（视频候选 %lu）",
-                              fmt->nb_streams, (unsigned long)videoCandidates.count]];
+                              @"已钉 V/A，提前丢弃其余流（保留 #%d/#%d）",
+                              vindex, aindex]];
+        } else {
+            for (unsigned i = 0; i < fmt->nb_streams; i++)
+                fmt->streams[i]->discard = AVDISCARD_DEFAULT;
+            if (vindex < 0 && aindex < 0)
+                [self emitDevLog:@"未选中音视频流，保留全部流以免 demux 卡死"];
+            else
+                [self emitDevLog:[NSString stringWithFormat:
+                                  @"选流后出帧前保留全部 %u 路（视频候选 %lu）",
+                                  fmt->nb_streams, (unsigned long)videoCandidates.count]];
+        }
     }
 
     if (vindex >= 0) {
@@ -1539,11 +1575,6 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
         [self emitUserLog:[NSString stringWithFormat:@"预览跳过 %@（未发现音视频流）", channelTag]];
         goto cleanup;
     }
-
-    /* When scan already gave a video PID, never hot-switch to another program's ES.
-     * audioOnly also "pins" to no-video so demux never steals a TV picture. */
-    const BOOL pinVideoPid = (resolvedVideoPid > 0);
-    const BOOL forbidVideo = audioOnly;
 
     if (!forbidVideo && vindex >= 0) {
         enum AVCodecID cid = fmt->streams[vindex]->codecpar->codec_id;
@@ -1654,6 +1685,7 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
     [candPkts removeAllObjects];
     [candBytes removeAllObjects];
     int sawSeqHeader = 0; /* AVS 0xB0 seen on current stream */
+    BOOL skipUntilRap = NO; /* after Invalid data: drop P/B until B0/B3 */
     MosaicDiag mosaic = {0};
     mosaic.lastPts = AV_NOPTS_VALUE;
     MosaicDiag mosaicMark = {0}; /* snapshot for 1Hz deltas */
@@ -2143,11 +2175,29 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
                 }
             }
 
+            /* After Invalid data: skip P/B until RAP so cavs does not keep failing. */
+            if (skipUntilRap && framesShown > 0) {
+                BOOL isRap = (pkt->flags & AV_PKT_FLAG_KEY) ||
+                             avs_es_has_rap(pkt->data, pkt->size);
+                if (!isRap)
+                    continue;
+                skipUntilRap = NO;
+                avcodec_flush_buffers(vctx);
+                [self emitDevLog:@"Invalid data 后等到 RAP，恢复送解"];
+            }
+
+            uint64_t failBefore = mosaic.sendFail;
             BOOL ok = [self decodeVideoPacket:pkt vctx:vctx frame:frame sws:&sws
                                        rgbBuf:&rgbBuf rgbSize:&rgbSize
                                  decodeErrors:&videoDecodeErrors
                                          diag:&mosaic];
+            if (!ok && framesShown > 0 && mosaic.sendFail > failBefore &&
+                mosaic.lastSendErr == AVERROR_INVALIDDATA) {
+                skipUntilRap = YES;
+                avcodec_flush_buffers(vctx);
+            }
             if (ok) {
+                skipUntilRap = NO;
                 framesShown++;
                 if (framesShown == 1) {
                     for (unsigned i = 0; i < fmt->nb_streams; i++) {
