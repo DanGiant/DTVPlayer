@@ -33,7 +33,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (uint16_t)pmtPidFromTS:(NSData *)ts programNumber:(uint16_t)progNum;
 
 /// Parse PMT for video/audio/PCR PIDs. Returns YES if section looks valid.
-/// When video stream_type is missing/odd, falls back to PCR_PID (usually the video PID).
+/// Untyped ES may fall back to PCR_PID only when no audio ES exists (avoids labeling radio as TV).
 /// `outVideoStreamType` receives the MPEG-TS stream_type byte for the chosen video ES (0 if unknown).
 + (BOOL)parsePMT:(NSData *)pmt
         videoPid:(uint16_t *)outV

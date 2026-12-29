@@ -79,12 +79,16 @@
                 if ([item isKindOfClass:[NSDictionary class]])
                     [muxes addObject:[FrequencyMux fromDictionary:item]];
             }
-            /* Clear legacy PCR→videoPid=8000 mistake from older builds */
+            /* Clear legacy PCR→videoPid=8000; classify audio-only as radio. */
             BOOL scrubbed = NO;
             for (FrequencyMux *mux in muxes) {
                 for (Channel *ch in mux.channels) {
                     if (ch.videoPid == 8000) {
                         ch.videoPid = 0;
+                        scrubbed = YES;
+                    }
+                    if (ch.serviceType == 0 && ch.videoPid == 0 && ch.audioPid > 0) {
+                        ch.serviceType = 0x02; /* digital radio */
                         scrubbed = YES;
                     }
                 }

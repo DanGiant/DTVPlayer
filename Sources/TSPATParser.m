@@ -255,10 +255,11 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
     return best;
 }
 
-#pragma mark - SDT names
+#pragma mark - SDT names / service_type
 
-+ (NSDictionary<NSNumber *, NSString *> *)serviceNamesFromSDT:(NSData *)ts {
-    NSMutableDictionary<NSNumber *, NSString *> *map = [NSMutableDictionary dictionary];
+/** @{ @(sid): @{ @"name": NSString, @"type": @(service_type) } } */
++ (NSDictionary<NSNumber *, NSDictionary *> *)serviceInfoFromSDT:(NSData *)ts {
+    NSMutableDictionary<NSNumber *, NSDictionary *> *map = [NSMutableDictionary dictionary];
     /* SDT actual=0x42, other=0x46 on PID 0x0011 */
     for (int tid = 0x42; tid <= 0x46; tid += 4) {
         NSArray<NSData *> *secs = [self sectionsFromTS:ts pid:0x0011 expectedTableId:tid requireCRC:YES];
@@ -276,11 +277,13 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
                 pos += 5;
                 NSUInteger descEnd = MIN(end, pos + descLoop);
                 NSString *name = nil;
+                uint8_t serviceType = 0;
                 while (pos + 2 <= descEnd) {
                     uint8_t tag = s[pos];
                     uint8_t dlen = s[pos + 1];
                     if (pos + 2 + dlen > descEnd) break;
                     if (tag == 0x48 && dlen >= 3) { /* service_descriptor */
+                        serviceType = s[pos + 2];
                         uint8_t providerLen = s[pos + 3];
                         NSUInteger nameOff = pos + 4 + providerLen;
                         if (nameOff < pos + 2 + dlen) {
@@ -293,12 +296,38 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
                     pos += 2 + dlen;
                 }
                 pos = descEnd;
-                if (name.length > 0)
-                    map[@(sid)] = name;
+                if (name.length == 0 && serviceType == 0)
+                    continue;
+                NSMutableDictionary *info = [NSMutableDictionary dictionary];
+                if (name.length > 0) info[@"name"] = name;
+                if (serviceType > 0) info[@"type"] = @(serviceType);
+                NSDictionary *prev = map[@(sid)];
+                if (!prev || (serviceType > 0 && [prev[@"type"] unsignedIntValue] == 0) ||
+                    (name.length > 0 && ![prev[@"name"] length])) {
+                    if (prev) {
+                        if (!info[@"name"] && prev[@"name"]) info[@"name"] = prev[@"name"];
+                        if (!info[@"type"] && prev[@"type"]) info[@"type"] = prev[@"type"];
+                    }
+                    map[@(sid)] = info;
+                }
             }
         }
     }
     return map;
+}
+
++ (NSDictionary<NSNumber *, NSString *> *)serviceNamesFromSDT:(NSData *)ts {
+    NSDictionary *info = [self serviceInfoFromSDT:ts];
+    NSMutableDictionary *map = [NSMutableDictionary dictionary];
+    for (NSNumber *sid in info) {
+        NSString *name = info[sid][@"name"];
+        if (name.length > 0) map[sid] = name;
+    }
+    return map;
+}
+
++ (BOOL)sdtServiceTypeIsRadio:(uint8_t)t {
+    return (t == 0x02 || t == 0x07 || t == 0x0A);
 }
 
 /** Decode DVB text (prefer UTF-8 / GB2312 common in CN; strip control codes). */
@@ -564,11 +593,12 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
         i += 5 + esInfoLen;
     }
 
-    if (!video && fallbackEs) {
+    /* Never invent a video PID for audio-only (radio) services — PCR/data
+     * fallback would later make the player latch onto another program's ES. */
+    if (!video && fallbackEs && !audio) {
         video = fallbackEs;
         videoType = fallbackType;
     }
-    /* Still avoid inventing video from PCR when PMT lists no ES at all */
 
     if (outV) *outV = video;
     if (outA) *outA = audio;
@@ -685,7 +715,7 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
     /* Refuse to invent programs from demod noise (HK DVB-T false lock, etc.) */
     if (![self isLikelyMPEGTS:data]) return result;
 
-    NSDictionary<NSNumber *, NSString *> *sdtNames = [self serviceNamesFromSDT:data];
+    NSDictionary<NSNumber *, NSDictionary *> *sdtInfo = [self serviceInfoFromSDT:data];
 
     /* --- PAT (table_id 0x00, PID 0): merge ALL section_numbers (HD muxes often split) --- */
     NSArray<NSData *> *patSecs = [self sectionsFromTS:data pid:0x0000
@@ -762,9 +792,16 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
         if (pmt)
             [self parsePMT:pmt videoPid:&videoPid audioPid:&audioPid];
 
-        NSString *name = sdtNames[@(sid)];
-        if (name.length == 0)
-            name = [NSString stringWithFormat:@"节目 %d (SID %u)", index, sid];
+        NSDictionary *sdt = sdtInfo[@(sid)];
+        uint8_t serviceType = (uint8_t)[sdt[@"type"] unsignedIntValue];
+        NSString *name = sdt[@"name"];
+        BOOL radio = [self sdtServiceTypeIsRadio:serviceType] ||
+                     (videoPid == 0 && audioPid > 0);
+        if (name.length == 0) {
+            name = radio
+                ? [NSString stringWithFormat:@"广播 %d (SID %u)", index, sid]
+                : [NSString stringWithFormat:@"节目 %d (SID %u)", index, sid];
+        }
 
         Channel *c = [[Channel alloc] initWithFrequencyHz:freqHz name:name];
         c.bandwidthHz = bwHz;
@@ -772,6 +809,7 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
         c.pmtPid = pmtPid;
         c.videoPid = videoPid;
         c.audioPid = audioPid;
+        c.serviceType = serviceType;
         c.signalStrength = strength;
         c.snr = snr;
         c.locked = YES;
@@ -795,6 +833,20 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
             return viaFF;
         if (result.count == 0 && viaFF.count > 0)
             return viaFF;
+    }
+
+    /* Fill missing SDT service_type onto any path (native or FFmpeg). */
+    if (sdtInfo.count > 0) {
+        for (Channel *c in result) {
+            NSDictionary *sdt = sdtInfo[@(c.serviceId)];
+            if (!sdt) continue;
+            uint8_t t = (uint8_t)[sdt[@"type"] unsignedIntValue];
+            if (t > 0 && c.serviceType == 0)
+                c.serviceType = t;
+            NSString *n = sdt[@"name"];
+            if (n.length > 0 && ([c.name hasPrefix:@"节目 "] || [c.name hasPrefix:@"广播 "]))
+                c.name = n;
+        }
     }
 
     return result;
@@ -882,7 +934,7 @@ static int64_t tspat_mem_seek(void *opaque, int64_t offset, int whence) {
 
     avformat_find_stream_info(fmt, NULL);
 
-    NSDictionary<NSNumber *, NSString *> *sdtNames = [self serviceNamesFromSDT:aligned];
+    NSDictionary<NSNumber *, NSDictionary *> *sdtInfo = [self serviceInfoFromSDT:aligned];
     int index = 1;
     NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
 
@@ -930,7 +982,9 @@ static int64_t tspat_mem_seek(void *opaque, int64_t offset, int whence) {
             continue;
 
         [seen addObject:@(sid)];
-        NSString *name = sdtNames[@(sid)];
+        NSDictionary *sdt = sdtInfo[@(sid)];
+        uint8_t serviceType = (uint8_t)[sdt[@"type"] unsignedIntValue];
+        NSString *name = sdt[@"name"];
         if (name.length == 0 && prog->metadata) {
             AVDictionaryEntry *e =
                 av_dict_get(prog->metadata, "service_name", NULL, 0);
@@ -939,8 +993,13 @@ static int64_t tspat_mem_seek(void *opaque, int64_t offset, int whence) {
             if (e && e->value && e->value[0])
                 name = @(e->value);
         }
-        if (name.length == 0)
-            name = [NSString stringWithFormat:@"节目 %d (SID %u)", index, sid];
+        BOOL radio = [self sdtServiceTypeIsRadio:serviceType] ||
+                     (videoPid == 0 && audioPid > 0);
+        if (name.length == 0) {
+            name = radio
+                ? [NSString stringWithFormat:@"广播 %d (SID %u)", index, sid]
+                : [NSString stringWithFormat:@"节目 %d (SID %u)", index, sid];
+        }
 
         Channel *c = [[Channel alloc] initWithFrequencyHz:freqHz name:name];
         c.bandwidthHz = bwHz;
@@ -948,6 +1007,7 @@ static int64_t tspat_mem_seek(void *opaque, int64_t offset, int whence) {
         c.pmtPid = pmtPid;
         c.videoPid = videoPid;
         c.audioPid = audioPid;
+        c.serviceType = serviceType;
         c.signalStrength = strength;
         c.snr = snr;
         c.locked = YES;

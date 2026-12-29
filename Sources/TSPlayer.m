@@ -1009,13 +1009,24 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
     uint16_t resolvedAudioPid = channel.audioPid;
     uint16_t pmtPid = channel.pmtPid;
     uint8_t resolvedVideoStreamType = 0; /* MPEG-TS stream_type; drives decoder choice */
+    /* Radio / audio-only: never latch onto another program's video on the same mux. */
+    BOOL audioOnly = channel.isRadio;
     if (resolvedVideoPid == 8000) {
         [self emitDevLog:[NSString stringWithFormat:
                           @"忽略旧版错误 vPID=8000（PCR 误存），将从 PMT 重解析 SID=%u",
                           channel.serviceId]];
         resolvedVideoPid = 0;
     }
-    if (!preview && resolvedVideoPid == 0 && pmtPid > 0) {
+    if (audioOnly) {
+        resolvedVideoPid = 0;
+        [self emitDevLog:[NSString stringWithFormat:
+                          @"广播/纯音频节目 SID=%u A=%u — 禁用视频选流",
+                          channel.serviceId, resolvedAudioPid]];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.videoView clearFrame];
+        });
+    }
+    if (!preview && !audioOnly && resolvedVideoPid == 0 && pmtPid > 0) {
         NSMutableData *sample = [NSMutableData dataWithCapacity:1024 * 1024];
         uint8_t chunk[32768];
         for (int i = 0; i < 40 && !self.stopRequested; i++) {
@@ -1040,11 +1051,22 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
             uint8_t vst = 0;
             [TSPATParser parsePMT:pmt videoPid:&v audioPid:&a pcrPid:&pcr videoStreamType:&vst];
             [self emitDevLog:[TSPATParser describePMT:pmt]];
-            if (v > 0) resolvedVideoPid = v;
             if (a > 0) resolvedAudioPid = a;
-            resolvedVideoStreamType = vst;
+            if (v > 0) {
+                resolvedVideoPid = v;
+                resolvedVideoStreamType = vst;
+            } else if (a > 0) {
+                /* PMT confirms audio-only — treat as radio for this session */
+                audioOnly = YES;
+                resolvedVideoPid = 0;
+                [self emitDevLog:@"PMT 无视频 ES，按广播模式播放（不抢同频电视画面）"];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self.videoView clearFrame];
+                });
+            }
             [self emitDevLog:[NSString stringWithFormat:
-                              @"PMT重解析 → V=%u A=%u type=0x%02x", v, a, vst]];
+                              @"PMT重解析 → V=%u A=%u type=0x%02x%@",
+                              v, a, vst, audioOnly ? @" [广播]" : @""]];
         } else {
             [self emitDevLog:[NSString stringWithFormat:
                               @"PMT重解析失败（pid=%u，采样 %lu B），继续用已存 PID 打开",
@@ -1064,7 +1086,7 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
      * Known V/A PIDs: short probe. Long open+analyze used to stop bulk reads
      * (EOF) and the stick would drop RF lock → USB 0.
      */
-    BOOL needDeepProbe = (!preview && resolvedVideoPid == 0);
+    BOOL needDeepProbe = (!preview && !audioOnly && resolvedVideoPid == 0);
     CFAbsoluteTime probeSeconds = preview ? 2.0 : (needDeepProbe ? 4.0 : 2.5);
     opaque.deadline = CFAbsoluteTimeGetCurrent() + probeSeconds;
     opaque.probePhase = 1;
@@ -1356,19 +1378,22 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
              si, fmt->streams[si]->id & 0x1FFF, cp->codec_type, cp->codec_id];
             if (cp->codec_type == AVMEDIA_TYPE_AUDIO && progAudio < 0)
                 progAudio = (int)si;
-            int sc = ts_video_score(cp);
-            if (sc > 0)
-                [videoCandidates addObject:@(si)];
-            if (sc > bestInScore) {
-                bestInScore = sc;
-                bestInProg = (int)si;
+            if (!audioOnly) {
+                int sc = ts_video_score(cp);
+                if (sc > 0)
+                    [videoCandidates addObject:@(si)];
+                if (sc > bestInScore) {
+                    bestInScore = sc;
+                    bestInProg = (int)si;
+                }
             }
         }
         [self emitDevLog:plist];
         if (aindex < 0 && progAudio >= 0) aindex = progAudio;
-        if (vindex < 0 && bestInProg >= 0) vindex = bestInProg;
-        /* If program has no typed video yet, keep first non-audio ES as placeholder */
-        if (vindex < 0) {
+        if (!audioOnly && vindex < 0 && bestInProg >= 0) vindex = bestInProg;
+        /* If program has no typed video yet, keep first non-audio ES as placeholder.
+         * Never do this for radio — that placeholder becomes another TV's ES. */
+        if (!audioOnly && vindex < 0) {
             for (unsigned j = 0; j < matchedProg->nb_stream_indexes; j++) {
                 unsigned si = matchedProg->stream_index[j];
                 if (si >= fmt->nb_streams) continue;
@@ -1386,12 +1411,16 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
                           channel.serviceId, aindex]];
     }
 
-    /* 3) Global fallback only if program had no video — still record all candidates */
-    if (videoCandidates.count == 0) {
+    /* 3) Global video candidates — never for radio (would steal other SIDs' video). */
+    if (!audioOnly && videoCandidates.count == 0) {
         for (unsigned i = 0; i < fmt->nb_streams; i++) {
             if (ts_video_score(fmt->streams[i]->codecpar) > 0)
                 [videoCandidates addObject:@(i)];
         }
+    }
+    if (audioOnly) {
+        vindex = -1;
+        [videoCandidates removeAllObjects];
     }
     /* Dump every program so we can see where video actually lives */
     {
@@ -1420,9 +1449,14 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
         int r = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, vindex >= 0 ? vindex : -1, NULL, 0);
         if (r >= 0) aindex = r;
     }
-    if (vindex < 0 && resolvedVideoPid == 0 && videoCandidates.count > 0) {
+    if (!audioOnly && vindex < 0 && resolvedVideoPid == 0 && videoCandidates.count > 0) {
         [self emitDevLog:@"PMT 无视频 PID：先测各路码率再锁定（不预选 #0）"];
         /* Keep vindex=-1; demux will hot-pick the fattest candidate once stats exist */
+    }
+    if (audioOnly) {
+        [self emitStatus:[NSString stringWithFormat:@"广播播放中（仅音频）A=%u",
+                          resolvedAudioPid]];
+        [self emitDevLog:@"广播模式：跳过视频解码与同频码率选流"];
     }
 
     /*
@@ -1467,10 +1501,12 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
         goto cleanup;
     }
 
-    /* When scan already gave a video PID, never hot-switch to another program's ES. */
+    /* When scan already gave a video PID, never hot-switch to another program's ES.
+     * audioOnly also "pins" to no-video so demux never steals a TV picture. */
     const BOOL pinVideoPid = (resolvedVideoPid > 0);
+    const BOOL forbidVideo = audioOnly;
 
-    if (vindex >= 0) {
+    if (!forbidVideo && vindex >= 0) {
         enum AVCodecID cid = fmt->streams[vindex]->codecpar->codec_id;
         /* Without ES bytes, only open if FFmpeg/PMT already named a codec */
         const AVCodec *vcodec = find_video_decoder(cid, resolvedVideoStreamType);
@@ -1526,7 +1562,7 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
                     [self emitDevLog:@"AVS/CAVS：单线程解码"];
             }
         }
-    } else if (!preview) {
+    } else if (!preview && !forbidVideo) {
         [self emitStatus:@"暂未找到视频流，继续按码率/PMT 识别…"];
     }
 
@@ -1819,8 +1855,8 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
             fmt->pb->error = 0;
         }
 
-        /* Track traffic on every video-like PID (for hot-switch) */
-        if (framesShown == 0 && pkt->stream_index >= 0 &&
+        /* Track traffic on every video-like PID (for hot-switch) — not for radio. */
+        if (!forbidVideo && framesShown == 0 && pkt->stream_index >= 0 &&
             (unsigned)pkt->stream_index < fmt->nb_streams &&
             (ts_video_score(fmt->streams[pkt->stream_index]->codecpar) > 0 ||
              (resolvedVideoPid > 0 &&
@@ -1832,8 +1868,9 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
 
         /* No video selected yet: after ~1.2s lock onto the fattest video PID.
          * Skip when PMT/scan already pinned a PID — bitrate pick caused SID 308
-         * to decode SID 302's pid=513 (B6 only, never B0) on macOS 12. */
-        if (!vctx && !pinVideoPid && framesShown == 0 &&
+         * to decode SID 302's pid=513 (B6 only, never B0) on macOS 12.
+         * Also skip for radio: fattest PID on the mux is someone else's TV. */
+        if (!forbidVideo && !vctx && !pinVideoPid && framesShown == 0 &&
             (now - playStart) >= 1.2 && candBytes.count > 0) {
             int bestSi = -1;
             uint64_t bestB = 0;
@@ -1878,7 +1915,7 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
         }
 
         /* Late-discovered / PMT-resolved video — only on the pinned PID when known */
-        if (!vctx && pkt->stream_index >= 0 &&
+        if (!forbidVideo && !vctx && pkt->stream_index >= 0 &&
             (unsigned)pkt->stream_index < fmt->nb_streams) {
             AVCodecParameters *cp = fmt->streams[pkt->stream_index]->codecpar;
             int pktPid = fmt->streams[pkt->stream_index]->id & 0x1FFF;
@@ -1940,7 +1977,7 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
         }
         /* Before first frame: also accept packets from other video candidates */
         BOOL isAltVideo = NO;
-        if (!pinVideoPid && !isCurrentVideo && framesShown == 0 && vctx &&
+        if (!forbidVideo && !pinVideoPid && !isCurrentVideo && framesShown == 0 && vctx &&
             pkt->stream_index >= 0 && (unsigned)pkt->stream_index < fmt->nb_streams &&
             ts_video_score(fmt->streams[pkt->stream_index]->codecpar) > 0) {
             isAltVideo = YES;
@@ -2179,6 +2216,18 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
         } else if (aindex >= 0 && pkt->stream_index == aindex && actx) {
             audioPackets++;
             [self decodeAudioPacket:pkt actx:actx aframe:aframe decodeErrors:&audioDecodeErrors];
+            /* Radio: after audio starts, drop foreign video PIDs so demux stays light. */
+            if (forbidVideo && audioPackets == 1) {
+                for (unsigned i = 0; i < fmt->nb_streams; i++) {
+                    if ((int)i == aindex)
+                        fmt->streams[i]->discard = AVDISCARD_DEFAULT;
+                    else
+                        fmt->streams[i]->discard = AVDISCARD_ALL;
+                }
+                [self emitDevLog:[NSString stringWithFormat:
+                                  @"广播：已锁定音频流 #%d，丢弃其余 %u 路",
+                                  aindex, fmt->nb_streams]];
+            }
         }
 
         av_packet_unref(pkt);

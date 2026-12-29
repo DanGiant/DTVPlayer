@@ -14,6 +14,44 @@
     return self;
 }
 
+- (BOOL)isRadio {
+    /* ETSI EN 300 468 service_type */
+    switch (self.serviceType) {
+        case 0x02: /* digital radio */
+        case 0x07: /* FM radio */
+        case 0x0A: /* advanced codec digital radio */
+            return YES;
+        case 0x01: /* digital TV */
+        case 0x16: /* advanced codec digital SD TV */
+        case 0x19: /* advanced codec digital HD TV */
+        case 0x1F: /* HEVC digital TV */
+        case 0x20: /* HEVC UHD */
+            return NO;
+        default:
+            break;
+    }
+    /* No SDT type: audio-only PMT ⇒ radio; video PID ⇒ TV */
+    if (self.videoPid > 0)
+        return NO;
+    return self.audioPid > 0;
+}
+
+- (BOOL)isTelevision {
+    if (self.isRadio)
+        return NO;
+    return self.videoPid > 0 || self.serviceType == 0x01 ||
+           self.serviceType == 0x16 || self.serviceType == 0x19 ||
+           self.serviceType == 0x1F || self.serviceType == 0x20;
+}
+
+- (NSString *)mediaKindLabel {
+    if (self.isRadio)
+        return @"广播";
+    if (self.isTelevision || self.videoPid > 0)
+        return @"电视";
+    return @"节目";
+}
+
 - (instancetype)initWithCoder:(NSCoder *)coder {
     self = [super init];
     if (self) {
@@ -24,6 +62,7 @@
         _pmtPid = (uint16_t)[coder decodeIntForKey:@"pmtPid"];
         _videoPid = (uint16_t)[coder decodeIntForKey:@"videoPid"];
         _audioPid = (uint16_t)[coder decodeIntForKey:@"audioPid"];
+        _serviceType = (uint8_t)[coder decodeIntForKey:@"serviceType"];
         _signalStrength = (uint16_t)[coder decodeIntForKey:@"signalStrength"];
         _snr = (uint16_t)[coder decodeIntForKey:@"snr"];
         _locked = [coder decodeBoolForKey:@"locked"];
@@ -39,6 +78,7 @@
     [coder encodeInt:self.pmtPid forKey:@"pmtPid"];
     [coder encodeInt:self.videoPid forKey:@"videoPid"];
     [coder encodeInt:self.audioPid forKey:@"audioPid"];
+    [coder encodeInt:self.serviceType forKey:@"serviceType"];
     [coder encodeInt:self.signalStrength forKey:@"signalStrength"];
     [coder encodeInt:self.snr forKey:@"snr"];
     [coder encodeBool:self.locked forKey:@"locked"];
@@ -51,6 +91,7 @@
     c.pmtPid = self.pmtPid;
     c.videoPid = self.videoPid;
     c.audioPid = self.audioPid;
+    c.serviceType = self.serviceType;
     c.signalStrength = self.signalStrength;
     c.snr = self.snr;
     c.locked = self.locked;
@@ -66,6 +107,7 @@
         @"pmtPid": @(self.pmtPid),
         @"videoPid": @(self.videoPid),
         @"audioPid": @(self.audioPid),
+        @"serviceType": @(self.serviceType),
         @"signalStrength": @(self.signalStrength),
         @"snr": @(self.snr),
         @"locked": @(self.locked),
@@ -80,6 +122,7 @@
     c.pmtPid = (uint16_t)[dict[@"pmtPid"] unsignedIntValue];
     c.videoPid = (uint16_t)[dict[@"videoPid"] unsignedIntValue];
     c.audioPid = (uint16_t)[dict[@"audioPid"] unsignedIntValue];
+    c.serviceType = (uint8_t)[dict[@"serviceType"] unsignedIntValue];
     c.signalStrength = (uint16_t)[dict[@"signalStrength"] unsignedIntValue];
     c.snr = (uint16_t)[dict[@"snr"] unsignedIntValue];
     c.locked = [dict[@"locked"] boolValue];

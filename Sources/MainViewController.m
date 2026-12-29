@@ -746,10 +746,20 @@ objectValueForTableColumn:(NSTableColumn *)tableColumn
         if ([col isEqualToString:@"snr"]) return [NSString stringWithFormat:@"%u", mux.snr];
     } else if ([item isKindOfClass:[Channel class]]) {
         Channel *c = (Channel *)item;
-        if ([col isEqualToString:@"name"]) return c.name;
+        if ([col isEqualToString:@"name"]) {
+            NSString *kind = c.mediaKindLabel;
+            if (kind.length > 0 && ![c.name containsString:kind])
+                return [NSString stringWithFormat:@"[%@] %@", kind, c.name];
+            return c.name;
+        }
         if ([col isEqualToString:@"info"]) {
+            if (c.isRadio) {
+                if (c.audioPid)
+                    return [NSString stringWithFormat:@"广播 A%u", c.audioPid];
+                return [NSString stringWithFormat:@"广播 SID %u", c.serviceId];
+            }
             if (c.videoPid || c.audioPid)
-                return [NSString stringWithFormat:@"V%u A%u", c.videoPid, c.audioPid];
+                return [NSString stringWithFormat:@"电视 V%u A%u", c.videoPid, c.audioPid];
             return [NSString stringWithFormat:@"SID %u", c.serviceId];
         }
         if ([col isEqualToString:@"signal"]) return c.signalPercentString;
