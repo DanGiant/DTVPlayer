@@ -27,6 +27,7 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
 @property (nonatomic, strong) NSButton *saveButton;
 @property (nonatomic, strong) NSButton *playButton;
 @property (nonatomic, strong) NSButton *stopPlayButton;
+@property (nonatomic, strong) NSButton *recordButton;
 @property (nonatomic, strong) NSButton *prevButton;
 @property (nonatomic, strong) NSButton *nextButton;
 @property (nonatomic, strong) NSButton *clearLogButton;
@@ -90,6 +91,7 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     self.player.videoView = self.videoView;
     [self reloadOutline];
     [self updateLogChrome];
+    [self updateRecordButton];
     [self appendUserLog:@"就绪。选择频道后即可播放。"];
     [self appendDevLog:@"开发日志已启用时可查看搜台/播放管线细节（USB、TS、demux、解码错误等）。"];
     [self.deviceManager findDevice];
@@ -121,6 +123,8 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     self.saveButton = [self button:@"保存频道" action:@selector(onSave:)];
     self.playButton = [self button:@"播放" action:@selector(onPlay:)];
     self.stopPlayButton = [self button:@"停止播放" action:@selector(onStopPlay:)];
+    self.recordButton = [self button:@"录像" action:@selector(onRecord:)];
+    self.recordButton.toolTip = @"录制当前节目 MPEG-TS 到 ~/Downloads/DTVPlayer/";
     self.prevButton = [self button:@"上一台" action:@selector(onPrev:)];
     self.nextButton = [self button:@"下一台" action:@selector(onNext:)];
     self.clearLogButton = [self button:@"清空日志" action:@selector(onClearLog:)];
@@ -275,7 +279,7 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     [self.mediaSplit setHoldingPriority:NSLayoutPriorityDefaultHigh forSubviewAtIndex:0];
     [self.mediaSplit setHoldingPriority:NSLayoutPriorityDefaultLow forSubviewAtIndex:1];
 
-    NSStackView *playRow = [NSStackView stackViewWithViews:@[self.prevButton, self.playButton, self.stopPlayButton, self.nextButton, self.playerStatusLabel]];
+    NSStackView *playRow = [NSStackView stackViewWithViews:@[self.prevButton, self.playButton, self.stopPlayButton, self.recordButton, self.nextButton, self.playerStatusLabel]];
     playRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     playRow.spacing = 8;
     playRow.translatesAutoresizingMaskIntoConstraints = NO;
@@ -698,6 +702,32 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
 - (void)onStopPlay:(id)sender {
     [self appendUserLog:@"已停止播放"];
     [self.player stop];
+    [self updateRecordButton];
+}
+
+- (void)onRecord:(id)sender {
+    (void)sender;
+    if (self.player.isRecording) {
+        [self.player stopRecording];
+        [self updateRecordButton];
+        return;
+    }
+    if (!self.player.isPlaying) {
+        [self alert:@"请先播放频道，再开始录像"];
+        return;
+    }
+    NSError *err = nil;
+    if (![self.player startRecording:&err]) {
+        [self alert:err.localizedDescription ?: @"无法开始录像"];
+        return;
+    }
+    [self updateRecordButton];
+}
+
+- (void)updateRecordButton {
+    BOOL rec = self.player.isRecording;
+    self.recordButton.title = rec ? @"停止录像" : @"录像";
+    self.recordButton.enabled = self.player.isPlaying || rec;
 }
 
 - (void)videoViewDidRequestStop:(VideoView *)view {
@@ -956,6 +986,7 @@ objectValueForTableColumn:(NSTableColumn *)tableColumn
 
 - (void)player:(TSPlayer *)player didChangePlaying:(BOOL)playing {
     [self updateMediaPane];
+    [self updateRecordButton];
     if (self.scanner.isScanning) {
         self.playerStatusLabel.stringValue = playing ? @"播放: 搜台预览中" : @"播放: 预览结束，继续搜台";
         [self appendDevLog:playing ? @"preview session start" : @"preview session end"];
@@ -965,6 +996,14 @@ objectValueForTableColumn:(NSTableColumn *)tableColumn
     [self appendUserLog:playing ? @"播放中" : @"播放已停止"];
     [self appendDevLog:playing ? @"playback state → playing (FFmpeg soft decode)"
                                : @"playback state → stopped"];
+}
+
+- (void)player:(TSPlayer *)player didChangeRecording:(BOOL)recording path:(NSString *)path {
+    [self updateRecordButton];
+    if (recording && path.length)
+        self.playerStatusLabel.stringValue = [NSString stringWithFormat:@"录像中: %@", path.lastPathComponent];
+    else if (!recording && self.player.isPlaying)
+        self.playerStatusLabel.stringValue = @"播放: 进行中";
 }
 
 - (void)player:(TSPlayer *)player didFail:(NSError *)error {

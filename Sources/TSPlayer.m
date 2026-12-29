@@ -3,6 +3,7 @@
 #import "MediaQueues.h"
 #import <unistd.h>
 #import <math.h>
+#import <errno.h>
 
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -36,6 +37,7 @@ enum { kMaxFilterPids = 16 };
 
 typedef struct {
     DeviceManager * __unsafe_unretained mgr;
+    TSPlayer * __unsafe_unretained player; /* for TS recording tap */
     volatile int *stopFlag;
     CFAbsoluteTime deadline; /* 0 = none; abort reads when reached */
     int probePhase;          /* 1 during open/find_stream_info — fail fast, no endless EAGAIN */
@@ -108,6 +110,8 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size);
 @property (nonatomic, strong) DeviceManager *deviceManager;
 @property (nonatomic, assign, readwrite, getter=isPlaying) BOOL playing;
 @property (nonatomic, strong, readwrite, nullable) Channel *currentChannel;
+@property (nonatomic, assign, readwrite, getter=isRecording) BOOL recording;
+@property (nonatomic, strong, readwrite, nullable) NSString *recordingPath;
 @property (nonatomic, strong) dispatch_queue_t playQueue; /* read + demux */
 @property (nonatomic, strong) dispatch_queue_t videoDecodeQueue;
 @property (nonatomic, strong) dispatch_queue_t audioDecodeQueue;
@@ -115,6 +119,9 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size);
 @property (nonatomic, assign) NSTimeInterval playbackDeadline; /* 0 = unlimited */
 @property (nonatomic, assign) BOOL skipTune; /* preview while already locked on freq */
 @property (nonatomic, assign) BOOL abortRequested; /* sticky cancel for scan stop */
+- (void)appendRecordingTS:(const uint8_t *)data length:(int)len;
+- (void)noteRecordingKeyframe;
+- (void)noteRecordingProgramPids;
 @end
 
 static const double kAudioPrebufferSecRadio = 0.20; /* 广播：200 ms PCM 后再开播 */
@@ -167,6 +174,24 @@ static const double kAVSyncLateSec = 0.08;   /* drop if video behind master */
     BOOL _videoPipeActive;
     BOOL _audioPipeActive;
     int _framesPresented; /* updated on video decode thread */
+    /* Active program PIDs (for single-program TS recording). */
+    uint16_t _playServiceId;
+    uint16_t _playVideoPid;
+    uint16_t _playAudioPid;
+    uint16_t _playPmtPid;
+    uint16_t _playPcrPid;
+    /* MPEG-TS recording (demux-aligned packets). */
+    NSLock *_recLock;
+    FILE *_recFile;
+    uint64_t _recBytes;
+    BOOL _recWaitKey;              /* TV: buffer until video RAP/keyframe */
+    NSMutableData *_recPending;    /* TS held before first keyframe */
+    CFAbsoluteTime _recArmAt;      /* when startRecording armed */
+    BOOL _recFilterEnable;         /* drop other programs' PIDs */
+    int _recNPids;
+    uint16_t _recPids[kMaxFilterPids];
+    uint16_t _recTsId;             /* transport_stream_id for rewritten PAT */
+    uint8_t _recPatCC;             /* continuity for synthetic PAT packets */
 }
 
 - (instancetype)initWithDeviceManager:(DeviceManager *)deviceManager {
@@ -180,6 +205,7 @@ static const double kAVSyncLateSec = 0.08;   /* drop if video behind master */
         _pcmLock = [[NSLock alloc] init];
         _pcmCarry = [NSMutableData data];
         _avClock = [[PlaybackClock alloc] init];
+        _recLock = [[NSLock alloc] init];
         _videoTimeBase = (AVRational){1, 90000};
         _audioTimeBase = (AVRational){1, 90000};
 #if LIBAVFORMAT_VERSION_MAJOR < 58
@@ -449,6 +475,12 @@ static int copy_aligned_ts(AVIOOpaque *o, uint8_t *out, int outSize,
     return outLen;
 }
 
+static void avio_tap_record(AVIOOpaque *o, const uint8_t *data, int len) {
+    if (!o || !o->player || o->probePhase || !data || len <= 0)
+        return;
+    [o->player appendRecordingTS:data length:len];
+}
+
 static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
     AVIOOpaque *o = opaque;
     if (!o || !o->mgr)
@@ -459,8 +491,10 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
     /* Prefer returning previously aligned leftovers first */
     if (o->carryLen >= 188) {
         int emit = copy_aligned_ts(o, buf, buf_size, NULL, 0);
-        if (emit > 0)
+        if (emit > 0) {
+            avio_tap_record(o, buf, emit);
             return emit;
+        }
     }
 
     /* Larger reads keep FX2 bulk FIFO draining; tiny reads + pauses stall the pipe. */
@@ -482,6 +516,7 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
             int emit = copy_aligned_ts(o, buf, buf_size, raw, n);
             if (emit > 0) {
                 o->bytesToDemux += (uint64_t)emit;
+                avio_tap_record(o, buf, emit);
                 return emit;
             }
             /* got data but no full packet yet — try again */
@@ -808,6 +843,11 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
     _stopFlag = 0;
     self.currentChannel = channel;
     self.playing = YES;
+    _playServiceId = channel.serviceId;
+    _playVideoPid = channel.videoPid;
+    _playAudioPid = channel.audioPid;
+    _playPmtPid = channel.pmtPid;
+    _playPcrPid = 0;
     /* Radio: disable fullscreen / aspect until a TV session. */
     [self setVideoControlsEnabledOnMain:!channel.isRadio];
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -821,6 +861,12 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
     self.playing = NO;
     self.playbackDeadline = 0;
     self.skipTune = NO;
+    [self stopRecording];
+    _playServiceId = 0;
+    _playVideoPid = 0;
+    _playAudioPid = 0;
+    _playPmtPid = 0;
+    _playPcrPid = 0;
     [self setVideoControlsEnabledOnMain:NO];
     dispatch_async(dispatch_get_main_queue(), ^{
         if ([self.delegate respondsToSelector:@selector(player:didChangePlaying:)]) {
@@ -883,8 +929,387 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
     dispatch_sync(self.playQueue, ^{});
     /* Decode threads are joined at end of runPlaybackForChannel on playQueue. */
     self.abortRequested = NO;
+    [self stopRecording];
     [self.videoView clearFrame];
     self.videoView.videoControlsEnabled = NO;
+}
+
+#pragma mark - TS recording
+
++ (NSString *)defaultRecordingDirectory {
+    NSString *home = NSHomeDirectory();
+    return [home stringByAppendingPathComponent:@"Downloads/DTVPlayer"];
+}
+
++ (NSString *)sanitizeFilename:(NSString *)name {
+    if (name.length == 0) return @"channel";
+    NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/\\?%*|\"<>:"];
+    NSArray *parts = [name componentsSeparatedByCharactersInSet:bad];
+    NSString *s = [parts componentsJoinedByString:@"_"];
+    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length == 0) s = @"channel";
+    if (s.length > 80) s = [s substringToIndex:80];
+    return s;
+}
+
+static const NSUInteger kRecPendingMaxBytes = 3 * 1024 * 1024; /* ~3 MB pre-key buffer */
+static const CFTimeInterval kRecKeyTimeoutSec = 8.0;
+
+static uint32_t rec_crc32_mpeg(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFF;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= ((uint32_t)data[i]) << 24;
+        for (int b = 0; b < 8; b++) {
+            if (crc & 0x80000000)
+                crc = (crc << 1) ^ 0x04C11DB7;
+            else
+                crc <<= 1;
+        }
+    }
+    return crc;
+}
+
+/** One 188-byte TS packet: PAT listing only (serviceId → pmtPid). */
+static void rec_build_single_pat(uint8_t out[188], uint16_t tsId,
+                                 uint16_t serviceId, uint16_t pmtPid, uint8_t cc) {
+    memset(out, 0xFF, 188);
+    out[0] = 0x47;
+    out[1] = 0x40; /* PUSI, PID=0 */
+    out[2] = 0x00;
+    out[3] = (uint8_t)(0x10 | (cc & 0x0F)); /* payload only */
+    out[4] = 0x00; /* pointer_field */
+
+    uint8_t *s = out + 5;
+    s[0] = 0x00; /* table_id = PAT */
+    s[1] = 0xB0; /* SSI=1, section_length high */
+    s[2] = 0x0D; /* section_length = 13 (ts_id..CRC) */
+    s[3] = (uint8_t)((tsId >> 8) & 0xFF);
+    s[4] = (uint8_t)(tsId & 0xFF);
+    s[5] = 0xC1; /* version=0, current_next=1 */
+    s[6] = 0x00; /* section_number */
+    s[7] = 0x00; /* last_section_number */
+    s[8] = (uint8_t)((serviceId >> 8) & 0xFF);
+    s[9] = (uint8_t)(serviceId & 0xFF);
+    s[10] = (uint8_t)(0xE0 | ((pmtPid >> 8) & 0x1F));
+    s[11] = (uint8_t)(pmtPid & 0xFF);
+    uint32_t crc = rec_crc32_mpeg(s, 12);
+    s[12] = (uint8_t)((crc >> 24) & 0xFF);
+    s[13] = (uint8_t)((crc >> 16) & 0xFF);
+    s[14] = (uint8_t)((crc >> 8) & 0xFF);
+    s[15] = (uint8_t)(crc & 0xFF);
+}
+
+/** Peek transport_stream_id from an original PAT packet (best effort). */
+static uint16_t rec_peek_pat_ts_id(const uint8_t *pkt) {
+    if (!pkt || pkt[0] != 0x47) return 0;
+    if ((pkt[1] & 0x40) == 0) return 0; /* need PUSI */
+    int afc = (pkt[3] >> 4) & 0x3;
+    int idx = 4;
+    if (afc == 2 || afc == 3) {
+        int afl = pkt[idx];
+        idx += 1 + afl;
+        if (idx >= 188) return 0;
+    }
+    if (afc == 0 || afc == 2) return 0; /* no payload */
+    if (idx >= 188) return 0;
+    int pointer = pkt[idx++];
+    idx += pointer;
+    if (idx + 5 >= 188) return 0;
+    if (pkt[idx] != 0x00) return 0; /* not PAT */
+    return (uint16_t)((pkt[idx + 3] << 8) | pkt[idx + 4]);
+}
+
+- (void)recAddPidLocked:(uint16_t)pid {
+    if (pid == 0 || pid == 0x1FFF) return;
+    if (_recNPids >= kMaxFilterPids) return;
+    for (int i = 0; i < _recNPids; i++) {
+        if (_recPids[i] == pid) return;
+    }
+    _recPids[_recNPids++] = pid;
+}
+
+- (void)recRebuildAllowlistLocked {
+    _recNPids = 0;
+    memset(_recPids, 0, sizeof(_recPids));
+    /* Always keep PAT (pid 0) via recPidAllowed; list program ES + PMT (+ PCR). */
+    [self recAddPidLocked:_playPmtPid];
+    [self recAddPidLocked:_playVideoPid];
+    [self recAddPidLocked:_playAudioPid];
+    [self recAddPidLocked:_playPcrPid];
+    Channel *ch = self.currentChannel;
+    if (ch) {
+        if (ch.serviceId > 0) _playServiceId = ch.serviceId;
+        [self recAddPidLocked:ch.pmtPid];
+        [self recAddPidLocked:ch.videoPid];
+        [self recAddPidLocked:ch.audioPid];
+    }
+    _recFilterEnable = (_recNPids > 0);
+}
+
+- (BOOL)recPidAllowedLocked:(uint16_t)pid {
+    if (!_recFilterEnable) return YES;
+    if (pid == 0) return YES;       /* PAT — rewritten to single program */
+    if (pid == 0x1FFF) return NO;   /* null */
+    for (int i = 0; i < _recNPids; i++) {
+        if (_recPids[i] == pid) return YES;
+    }
+    return NO;
+}
+
+/**
+ * Keep only current program PMT/V/A(/PCR).
+ * PID 0 (PAT): replace with a single-program PAT (drops other mux entries).
+ */
+- (int)recFilterPackets:(const uint8_t *)data length:(int)len
+                    out:(uint8_t *)out outCap:(int)outCap {
+    if (!data || !out || len < 188 || outCap < 188) return 0;
+    uint16_t sid = _playServiceId;
+    uint16_t pmt = _playPmtPid;
+    if (sid == 0 && self.currentChannel.serviceId > 0)
+        sid = self.currentChannel.serviceId;
+    if (pmt == 0 && self.currentChannel.pmtPid > 0)
+        pmt = self.currentChannel.pmtPid;
+    BOOL rewritePat = (sid > 0 && pmt > 0);
+
+    int outLen = 0;
+    for (int off = 0; off + 188 <= len; off += 188) {
+        if (data[off] != 0x47) continue;
+        uint16_t pid = (uint16_t)(((data[off + 1] & 0x1F) << 8) | data[off + 2]);
+        if (pid == 0) {
+            if (!rewritePat) continue; /* no SID/PMT yet — omit multi-program PAT */
+            /* Only on PUSI: one synthetic PAT; drop old multi-section tails. */
+            if ((data[off + 1] & 0x40) == 0) continue;
+            if (_recTsId == 0) {
+                uint16_t peeked = rec_peek_pat_ts_id(data + off);
+                if (peeked > 0) _recTsId = peeked;
+            }
+            if (outLen + 188 > outCap) break;
+            rec_build_single_pat(out + outLen,
+                                 _recTsId ? _recTsId : (uint16_t)1,
+                                 sid, pmt, _recPatCC);
+            _recPatCC = (uint8_t)((_recPatCC + 1) & 0x0F);
+            outLen += 188;
+            continue;
+        }
+        if (![self recPidAllowedLocked:pid]) continue;
+        if (outLen + 188 > outCap) break;
+        memcpy(out + outLen, data + off, 188);
+        outLen += 188;
+    }
+    return outLen;
+}
+
+- (void)recFlushPendingLocked {
+    if (!_recFile || _recPending.length == 0) return;
+    size_t n = fwrite(_recPending.bytes, 1, _recPending.length, _recFile);
+    _recBytes += (uint64_t)n;
+    [_recPending setLength:0];
+}
+
+- (void)appendRecordingTS:(const uint8_t *)data length:(int)len {
+    if (!data || len <= 0) return;
+    [_recLock lock];
+    if (!_recFile) {
+        [_recLock unlock];
+        return;
+    }
+
+    /* Filter to current program before buffer/write (stack ≤ one AVIO emit). */
+    uint8_t filtered[16384];
+    int flen = len;
+    const uint8_t *src = data;
+    if (_recFilterEnable) {
+        int cap = (int)sizeof(filtered);
+        if (cap > len) cap = len;
+        cap -= (cap % 188);
+        flen = [self recFilterPackets:data length:len out:filtered outCap:cap];
+        src = filtered;
+        if (flen <= 0) {
+            [_recLock unlock];
+            return;
+        }
+    }
+
+    if (_recWaitKey) {
+        if (!_recPending)
+            _recPending = [NSMutableData data];
+        [_recPending appendBytes:src length:(NSUInteger)flen];
+        /* Cap buffer; drop oldest 188-aligned prefix so PAT/PMT stay recent. */
+        while (_recPending.length > kRecPendingMaxBytes) {
+            NSUInteger drop = 188 * 64;
+            if (drop > _recPending.length) drop = _recPending.length;
+            drop -= (drop % 188);
+            if (drop == 0) break;
+            [_recPending replaceBytesInRange:NSMakeRange(0, drop) withBytes:NULL length:0];
+        }
+        /* Timeout: start without key so radio-like / stuck video still records. */
+        if (_recArmAt > 0 &&
+            (CFAbsoluteTimeGetCurrent() - _recArmAt) >= kRecKeyTimeoutSec) {
+            _recWaitKey = NO;
+            [self recFlushPendingLocked];
+            [_recLock unlock];
+            [self emitUserLog:@"录像等待关键帧超时，已开始写入"];
+            return;
+        }
+        [_recLock unlock];
+        return;
+    }
+    size_t n = fwrite(src, 1, (size_t)flen, _recFile);
+    _recBytes += (uint64_t)n;
+    [_recLock unlock];
+}
+
+/** Demux/play thread: refresh allowlist when V/A/PMT/PCR resolve. */
+- (void)noteRecordingProgramPids {
+    [_recLock lock];
+    if (_recFile)
+        [self recRebuildAllowlistLocked];
+    [_recLock unlock];
+}
+
+/** Demux thread: first video key/RAP unlocks TS writing (pending PSI kept). */
+- (void)noteRecordingKeyframe {
+    [_recLock lock];
+    if (!_recFile || !_recWaitKey) {
+        [_recLock unlock];
+        return;
+    }
+    _recWaitKey = NO;
+    [self recFlushPendingLocked];
+    uint64_t bytes = _recBytes;
+    [_recLock unlock];
+    [self emitUserLog:@"录像已从关键帧开始写入"];
+    [self emitDevLog:[NSString stringWithFormat:
+                      @"recording keyframe unlock, flushed %llu B pending+live",
+                      (unsigned long long)bytes]];
+}
+
+- (BOOL)startRecording:(NSError **)error {
+    if (!self.isPlaying) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"DTVPlayer"
+                                         code:1
+                                     userInfo:@{NSLocalizedDescriptionKey: @"请先开始播放再录像"}];
+        }
+        return NO;
+    }
+    [_recLock lock];
+    if (_recFile) {
+        [_recLock unlock];
+        if (error) {
+            *error = [NSError errorWithDomain:@"DTVPlayer"
+                                         code:2
+                                     userInfo:@{NSLocalizedDescriptionKey: @"已在录像中"}];
+        }
+        return NO;
+    }
+
+    NSString *dir = [[self class] defaultRecordingDirectory];
+    NSError *dirErr = nil;
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                   withIntermediateDirectories:YES
+                                                    attributes:nil
+                                                         error:&dirErr]) {
+        [_recLock unlock];
+        if (error) *error = dirErr;
+        return NO;
+    }
+
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    fmt.dateFormat = @"yyyyMMdd_HHmmss";
+    NSString *stamp = [fmt stringFromDate:[NSDate date]];
+    NSString *base = [[self class] sanitizeFilename:self.currentChannel.name ?: @"channel"];
+    NSString *freq = self.currentChannel.frequencyMHzString ?: @"";
+    NSString *file = [NSString stringWithFormat:@"%@_%@_%@.ts", base, freq, stamp];
+    file = [file stringByReplacingOccurrencesOfString:@" " withString:@""];
+    NSString *path = [dir stringByAppendingPathComponent:file];
+
+    FILE *fp = fopen(path.fileSystemRepresentation, "wb");
+    if (!fp) {
+        [_recLock unlock];
+        if (error) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain
+                                         code:errno
+                                     userInfo:@{NSLocalizedDescriptionKey:
+                                                    [NSString stringWithFormat:@"无法创建文件: %@", path]}];
+        }
+        return NO;
+    }
+    _recFile = fp;
+    _recBytes = 0;
+    _recPending = [NSMutableData data];
+    /* TV waits for RAP; radio / audio-only starts immediately. */
+    _recWaitKey = !self.currentChannel.isRadio;
+    _recArmAt = CFAbsoluteTimeGetCurrent();
+    _recPatCC = 0;
+    _recTsId = 0;
+    if (_playServiceId == 0 && self.currentChannel.serviceId > 0)
+        _playServiceId = self.currentChannel.serviceId;
+    [self recRebuildAllowlistLocked];
+    self.recording = YES;
+    self.recordingPath = path;
+    BOOL waitKey = _recWaitKey;
+    int nPids = _recNPids;
+    uint16_t sid = _playServiceId ?: self.currentChannel.serviceId;
+    uint16_t vPid = _playVideoPid ?: self.currentChannel.videoPid;
+    uint16_t aPid = _playAudioPid ?: self.currentChannel.audioPid;
+    uint16_t pmt = _playPmtPid ?: self.currentChannel.pmtPid;
+    [_recLock unlock];
+
+    if (waitKey) {
+        [self emitUserLog:[NSString stringWithFormat:@"开始录像（等待关键帧）→ %@", path]];
+    } else {
+        [self emitUserLog:[NSString stringWithFormat:@"开始录像（当前节目 TS）→ %@", path]];
+    }
+    [self emitDevLog:[NSString stringWithFormat:
+                      @"recording armed path=%@ waitKey=%d filter=%d SID=%u V=%u A=%u PMT=%u (PAT rewrite)",
+                      path, waitKey ? 1 : 0, nPids, sid, vPid, aPid, pmt]];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([self.delegate respondsToSelector:@selector(player:didChangeRecording:path:)]) {
+            [self.delegate player:self didChangeRecording:YES path:path];
+        }
+    });
+    return YES;
+}
+
+- (void)stopRecording {
+    NSString *path = nil;
+    uint64_t bytes = 0;
+    [_recLock lock];
+    if (_recFile) {
+        /* If still waiting for key, flush whatever we buffered (best effort). */
+        if (_recWaitKey)
+            [self recFlushPendingLocked];
+        fflush(_recFile);
+        fclose(_recFile);
+        _recFile = NULL;
+        path = self.recordingPath;
+        bytes = _recBytes;
+    }
+    _recWaitKey = NO;
+    _recPending = nil;
+    _recArmAt = 0;
+    _recFilterEnable = NO;
+    _recNPids = 0;
+    _recTsId = 0;
+    _recPatCC = 0;
+    BOOL was = self.isRecording;
+    self.recording = NO;
+    [_recLock unlock];
+    if (!was) return;
+
+    [self emitUserLog:[NSString stringWithFormat:@"停止录像（%.1f MB）%@",
+                       bytes / (1024.0 * 1024.0), path ?: @""]];
+    [self emitDevLog:[NSString stringWithFormat:@"recording stop bytes=%llu path=%@",
+                      (unsigned long long)bytes, path ?: @""]];
+    NSString *p = path;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([self.delegate respondsToSelector:@selector(player:didChangeRecording:path:)]) {
+            [self.delegate player:self didChangeRecording:NO path:p];
+        }
+    });
+    self.recordingPath = nil;
 }
 
 #pragma mark - Decode helpers
@@ -1762,11 +2187,16 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
             [self emitDevLog:[NSString stringWithFormat:
                               @"PMT重解析 → V=%u A=%u type=0x%02x%@",
                               v, a, vst, audioOnly ? @" [广播]" : @""]];
+            if (pcr > 0) _playPcrPid = pcr;
         } else {
             [self emitDevLog:[NSString stringWithFormat:
                               @"PMT重解析失败（pid=%u，采样 %lu B），继续用已存 PID 打开",
                               pmtPid, (unsigned long)sample.length]];
         }
+        _playVideoPid = resolvedVideoPid;
+        _playAudioPid = resolvedAudioPid;
+        _playPmtPid = pmtPid;
+        [self noteRecordingProgramPids];
         /* Drain a little so open sees fresh locked TS */
         uint8_t sink[8192];
         for (int i = 0; i < 4; i++)
@@ -1776,6 +2206,7 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
     AVIOOpaque opaque;
     memset(&opaque, 0, sizeof(opaque));
     opaque.mgr = self.deviceManager;
+    opaque.player = self;
     opaque.stopFlag = &_stopFlag;
     /*
      * Known V/A PIDs: short probe. Long open+analyze used to stop bulk reads
@@ -2171,6 +2602,25 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
     const BOOL pinVideoPid = (resolvedVideoPid > 0);
     const BOOL forbidVideo = audioOnly;
     [self setVideoControlsEnabledOnMain:!forbidVideo];
+
+    /* Snapshot program PIDs for single-program recording filter. */
+    if (channel.serviceId > 0) _playServiceId = channel.serviceId;
+    if (resolvedVideoPid > 0) _playVideoPid = resolvedVideoPid;
+    if (resolvedAudioPid > 0) _playAudioPid = resolvedAudioPid;
+    if (pmtPid > 0) _playPmtPid = pmtPid;
+    if (matchedProg) {
+        if (matchedProg->program_num > 0)
+            _playServiceId = (uint16_t)matchedProg->program_num;
+        if (matchedProg->pmt_pid > 0)
+            _playPmtPid = (uint16_t)matchedProg->pmt_pid;
+        if (matchedProg->pcr_pid > 0 && matchedProg->pcr_pid != 0x1FFF)
+            _playPcrPid = (uint16_t)matchedProg->pcr_pid;
+    }
+    if (vindex >= 0)
+        _playVideoPid = (uint16_t)(fmt->streams[vindex]->id & 0x1FFF);
+    if (aindex >= 0)
+        _playAudioPid = (uint16_t)(fmt->streams[aindex]->id & 0x1FFF);
+    [self noteRecordingProgramPids];
 
     /*
      * Pinned V/A: discard other PIDs early (less demux noise). When video PID
@@ -2828,6 +3278,17 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
             mosaic.vPktIn++;
             mosaic.vBytes += (uint64_t)MAX(pkt->size, 0);
             if (pkt->flags & AV_PKT_FLAG_KEY) mosaic.vPktKey++;
+            {
+                uint16_t curV = (uint16_t)(fmt->streams[pkt->stream_index]->id & 0x1FFF);
+                if (curV > 0 && curV != _playVideoPid) {
+                    _playVideoPid = curV;
+                    [self noteRecordingProgramPids];
+                }
+            }
+            /* Unlock TS recording at first keyframe / AVS RAP (B0/B3). */
+            if ((pkt->flags & AV_PKT_FLAG_KEY) ||
+                avs_es_has_rap(pkt->data, pkt->size))
+                [self noteRecordingKeyframe];
             if (pkt->flags & AV_PKT_FLAG_CORRUPT) {
                 mosaic.vPktCorrupt++;
                 if (mosaic.vPktCorrupt <= 5 || (mosaic.vPktCorrupt % 50) == 0) {

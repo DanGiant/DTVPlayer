@@ -20,6 +20,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)player:(TSPlayer *)player
 didUpdateServiceInfo:(NSDictionary<NSNumber *, NSDictionary *> *)info
     frequencyHz:(uint32_t)frequencyHz;
+- (void)player:(TSPlayer *)player didChangeRecording:(BOOL)recording path:(nullable NSString *)path;
 @end
 
 @interface TSPlayer : NSObject
@@ -28,6 +29,8 @@ didUpdateServiceInfo:(NSDictionary<NSNumber *, NSDictionary *> *)info
 @property (nonatomic, weak, nullable) VideoView *videoView;
 @property (nonatomic, readonly, getter=isPlaying) BOOL playing;
 @property (nonatomic, strong, nullable, readonly) Channel *currentChannel;
+@property (nonatomic, readonly, getter=isRecording) BOOL recording;
+@property (nonatomic, strong, nullable, readonly) NSString *recordingPath;
 
 - (instancetype)initWithDeviceManager:(DeviceManager *)deviceManager;
 - (void)playChannel:(Channel *)channel;
@@ -39,6 +42,13 @@ didUpdateServiceInfo:(NSDictionary<NSNumber *, NSDictionary *> *)info
 /// Signal the decode loop to exit without waiting/clearing (safe from any thread).
 - (void)requestStop;
 - (void)stop;
+
+/// Default directory: ~/Downloads/DTVPlayer/
++ (NSString *)defaultRecordingDirectory;
+/// Start writing demux-aligned MPEG-TS (current program filter) to a .ts file.
+/// Requires playback in progress. Returns NO and fills error on failure.
+- (BOOL)startRecording:(NSError * _Nullable * _Nullable)error;
+- (void)stopRecording;
 
 @end
 
