@@ -35,7 +35,11 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
 @property (nonatomic, strong) NSTextField *scanStatusLabel;
 @property (nonatomic, strong) NSTextField *signalLabel;
 @property (nonatomic, strong) NSOutlineView *outlineView;
+@property (nonatomic, strong) NSView *mediaHost;       /* right pane: video or radio */
 @property (nonatomic, strong) VideoView *videoView;
+@property (nonatomic, strong) NSView *radioPane;
+@property (nonatomic, strong) NSImageView *radioIconView;
+@property (nonatomic, strong) NSTextField *radioLabel;
 @property (nonatomic, strong) NSTextField *playerStatusLabel;
 @property (nonatomic, strong) NSTextField *logTitleLabel;
 @property (nonatomic, strong) NSScrollView *logScroll;
@@ -186,8 +190,79 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     self.videoView.wantsLayer = YES;
     self.videoView.layer.cornerRadius = 2;
     self.videoView.delegate = self;
+    self.videoView.hidden = YES;
 
-    /* Horizontal: list | video (drag divider to resize; video redraws on resize) */
+    self.radioPane = [[NSView alloc] initWithFrame:NSZeroRect];
+    self.radioPane.translatesAutoresizingMaskIntoConstraints = NO;
+    self.radioPane.wantsLayer = YES;
+    self.radioPane.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+    self.radioPane.layer.cornerRadius = 2;
+    self.radioPane.hidden = YES;
+
+    NSImage *radioImg = [NSImage imageNamed:@"radio-placeholder"];
+    if (!radioImg) {
+        NSString *path = [[NSBundle mainBundle] pathForResource:@"radio-placeholder" ofType:@"png"];
+        if (path) radioImg = [[NSImage alloc] initWithContentsOfFile:path];
+    }
+    if (!radioImg) {
+        if (@available(macOS 11.0, *)) {
+            radioImg = [NSImage imageWithSystemSymbolName:@"radio"
+                                accessibilityDescription:@"广播"];
+        }
+    }
+    self.radioIconView = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    self.radioIconView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.radioIconView.image = radioImg;
+    self.radioIconView.imageScaling = NSImageScaleProportionallyUpOrDown;
+    self.radioIconView.editable = NO;
+
+    self.radioLabel = [NSTextField labelWithString:@"广播节目"];
+    self.radioLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.radioLabel.alignment = NSTextAlignmentCenter;
+    self.radioLabel.font = [NSFont systemFontOfSize:15 weight:NSFontWeightMedium];
+    self.radioLabel.textColor = NSColor.secondaryLabelColor;
+
+    [self.radioPane addSubview:self.radioIconView];
+    [self.radioPane addSubview:self.radioLabel];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.radioIconView.centerXAnchor constraintEqualToAnchor:self.radioPane.centerXAnchor],
+        [self.radioIconView.centerYAnchor constraintEqualToAnchor:self.radioPane.centerYAnchor constant:-18],
+        [self.radioIconView.widthAnchor constraintEqualToConstant:128],
+        [self.radioIconView.heightAnchor constraintEqualToConstant:128],
+        [self.radioLabel.topAnchor constraintEqualToAnchor:self.radioIconView.bottomAnchor constant:12],
+        [self.radioLabel.centerXAnchor constraintEqualToAnchor:self.radioPane.centerXAnchor],
+        [self.radioLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.radioPane.leadingAnchor constant:16],
+        [self.radioLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.radioPane.trailingAnchor constant:-16],
+    ]];
+
+    /* Right-click on radio pane: stop only (no video commands). */
+    NSMenu *radioMenu = [[NSMenu alloc] initWithTitle:@"广播"];
+    NSMenuItem *stopRadio = [[NSMenuItem alloc] initWithTitle:@"停止播放"
+                                                       action:@selector(onStopPlay:)
+                                                keyEquivalent:@""];
+    stopRadio.target = self;
+    [radioMenu addItem:stopRadio];
+    self.radioPane.menu = radioMenu;
+
+    self.mediaHost = [[NSView alloc] initWithFrame:NSZeroRect];
+    self.mediaHost.translatesAutoresizingMaskIntoConstraints = NO;
+    self.mediaHost.wantsLayer = YES;
+    self.mediaHost.layer.backgroundColor = NSColor.controlBackgroundColor.CGColor;
+    self.mediaHost.layer.cornerRadius = 2;
+    [self.mediaHost addSubview:self.videoView];
+    [self.mediaHost addSubview:self.radioPane];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.videoView.topAnchor constraintEqualToAnchor:self.mediaHost.topAnchor],
+        [self.videoView.leadingAnchor constraintEqualToAnchor:self.mediaHost.leadingAnchor],
+        [self.videoView.trailingAnchor constraintEqualToAnchor:self.mediaHost.trailingAnchor],
+        [self.videoView.bottomAnchor constraintEqualToAnchor:self.mediaHost.bottomAnchor],
+        [self.radioPane.topAnchor constraintEqualToAnchor:self.mediaHost.topAnchor],
+        [self.radioPane.leadingAnchor constraintEqualToAnchor:self.mediaHost.leadingAnchor],
+        [self.radioPane.trailingAnchor constraintEqualToAnchor:self.mediaHost.trailingAnchor],
+        [self.radioPane.bottomAnchor constraintEqualToAnchor:self.mediaHost.bottomAnchor],
+    ]];
+
+    /* Horizontal: list | media host (drag divider to resize; video redraws on resize) */
     self.mediaSplit = [[NSSplitView alloc] initWithFrame:NSZeroRect];
     self.mediaSplit.translatesAutoresizingMaskIntoConstraints = NO;
     self.mediaSplit.vertical = YES;
@@ -195,7 +270,7 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     self.mediaSplit.delegate = self;
     /* Manual UserDefaults persistence — system autosave fights Auto Layout. */
     [self.mediaSplit addArrangedSubview:listScroll];
-    [self.mediaSplit addArrangedSubview:self.videoView];
+    [self.mediaSplit addArrangedSubview:self.mediaHost];
     /* Higher holding priority → keep width when the window is resized */
     [self.mediaSplit setHoldingPriority:NSLayoutPriorityDefaultHigh forSubviewAtIndex:0];
     [self.mediaSplit setHoldingPriority:NSLayoutPriorityDefaultLow forSubviewAtIndex:1];
@@ -864,7 +939,23 @@ objectValueForTableColumn:(NSTableColumn *)tableColumn
     [self alert:error.localizedDescription];
 }
 
+- (void)updateMediaPane {
+    Channel *ch = self.player.currentChannel;
+    BOOL playing = self.player.isPlaying;
+    BOOL isRadio = ch.isRadio;
+    BOOL showVideo = playing && ch && !isRadio;
+    BOOL showRadio = playing && ch && isRadio;
+    self.videoView.hidden = !showVideo;
+    self.radioPane.hidden = !showRadio;
+    if (showRadio) {
+        self.radioLabel.stringValue = ch.name.length > 0 ? ch.name : @"广播节目";
+    }
+    if (showVideo)
+        [self.videoView setNeedsDisplay:YES];
+}
+
 - (void)player:(TSPlayer *)player didChangePlaying:(BOOL)playing {
+    [self updateMediaPane];
     if (self.scanner.isScanning) {
         self.playerStatusLabel.stringValue = playing ? @"播放: 搜台预览中" : @"播放: 预览结束，继续搜台";
         [self appendDevLog:playing ? @"preview session start" : @"preview session end"];

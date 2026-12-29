@@ -797,11 +797,19 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
 
 #pragma mark - Public
 
+- (void)setVideoControlsEnabledOnMain:(BOOL)enabled {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.videoView.videoControlsEnabled = enabled;
+    });
+}
+
 - (void)beginPlaybackSession:(Channel *)channel {
     self.stopRequested = NO;
     _stopFlag = 0;
     self.currentChannel = channel;
     self.playing = YES;
+    /* Radio: disable fullscreen / aspect until a TV session. */
+    [self setVideoControlsEnabledOnMain:!channel.isRadio];
     dispatch_async(dispatch_get_main_queue(), ^{
         if ([self.delegate respondsToSelector:@selector(player:didChangePlaying:)]) {
             [self.delegate player:self didChangePlaying:YES];
@@ -813,6 +821,7 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
     self.playing = NO;
     self.playbackDeadline = 0;
     self.skipTune = NO;
+    [self setVideoControlsEnabledOnMain:NO];
     dispatch_async(dispatch_get_main_queue(), ^{
         if ([self.delegate respondsToSelector:@selector(player:didChangePlaying:)]) {
             [self.delegate player:self didChangePlaying:NO];
@@ -875,6 +884,7 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
     /* Decode threads are joined at end of runPlaybackForChannel on playQueue. */
     self.abortRequested = NO;
     [self.videoView clearFrame];
+    self.videoView.videoControlsEnabled = NO;
 }
 
 #pragma mark - Decode helpers
@@ -2160,6 +2170,7 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
      * audioOnly also "pins" to no-video so demux never steals a TV picture. */
     const BOOL pinVideoPid = (resolvedVideoPid > 0);
     const BOOL forbidVideo = audioOnly;
+    [self setVideoControlsEnabledOnMain:!forbidVideo];
 
     /*
      * Pinned V/A: discard other PIDs early (less demux noise). When video PID

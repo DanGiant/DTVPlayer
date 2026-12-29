@@ -31,8 +31,16 @@ typedef NS_ENUM(NSInteger, VideoAspectMode) {
                                                    object:self];
         _streamAspect = 0;
         _aspectMode = VideoAspectModeStream;
+        _videoControlsEnabled = YES;
+        self.hidden = YES; /* only shown while a TV channel is playing */
     }
     return self;
+}
+
+- (void)setVideoControlsEnabled:(BOOL)videoControlsEnabled {
+    _videoControlsEnabled = videoControlsEnabled;
+    if (!videoControlsEnabled && (self.isFullscreen || [self isInFullScreenMode]))
+        [self toggleFullscreen];
 }
 
 - (void)dealloc {
@@ -199,6 +207,7 @@ typedef NS_ENUM(NSInteger, VideoAspectMode) {
 
 - (NSMenu *)menuForEvent:(NSEvent *)event {
     (void)event;
+    BOOL videoOK = self.videoControlsEnabled;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"画面"];
     NSMenuItem *stop = [[NSMenuItem alloc] initWithTitle:@"停止播放"
                                                   action:@selector(onMenuStop:)
@@ -211,6 +220,7 @@ typedef NS_ENUM(NSInteger, VideoAspectMode) {
                                                 action:@selector(onMenuFullscreen:)
                                          keyEquivalent:@""];
     fs.target = self;
+    fs.enabled = videoOK; /* 广播 / 无视频时禁用全屏 */
     [menu addItem:fs];
 
     [menu addItem:[NSMenuItem separatorItem]];
@@ -219,6 +229,11 @@ typedef NS_ENUM(NSInteger, VideoAspectMode) {
                                                     action:nil
                                              keyEquivalent:@""];
     aspect.submenu = [self aspectRatioSubmenu];
+    aspect.enabled = videoOK;
+    if (!videoOK) {
+        for (NSMenuItem *it in aspect.submenu.itemArray)
+            it.enabled = NO;
+    }
     [menu addItem:aspect];
 
     return menu;
@@ -254,6 +269,9 @@ typedef NS_ENUM(NSInteger, VideoAspectMode) {
         });
         return;
     }
+
+    if (!self.videoControlsEnabled)
+        return;
 
     if ([self.delegate respondsToSelector:@selector(videoViewWillEnterFullscreen:)])
         [self.delegate videoViewWillEnterFullscreen:self];

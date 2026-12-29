@@ -75,13 +75,14 @@ $(BUILD)/obj/%.o: Sources/%.m | $(BUILD)/obj
 $(BUILD)/$(APP_NAME): $(OBJS) $(DCDTV_LIB)
 	$(CC) $(OBJS) $(LDFLAGS) -o $@
 
-$(APP): $(BUILD)/$(APP_NAME) Info.plist Resources/Frequencies.json Resources/dvb-usb-dcdtv330-01.fw Resources/AppIcon.icns
+$(APP): $(BUILD)/$(APP_NAME) Info.plist Resources/Frequencies.json Resources/dvb-usb-dcdtv330-01.fw Resources/AppIcon.icns Resources/radio-placeholder.png
 	mkdir -p $(MACOS_DIR) $(RES_DIR)
 	cp $(BUILD)/$(APP_NAME) $(MACOS_DIR)/
 	cp Info.plist $(APP)/Contents/
 	cp Resources/Frequencies.json $(RES_DIR)/
 	cp Resources/dvb-usb-dcdtv330-01.fw $(RES_DIR)/
 	cp Resources/AppIcon.icns $(RES_DIR)/
+	cp Resources/radio-placeholder.png $(RES_DIR)/
 	@if [ "$(FFMPEG_BUNDLE)" = "1" ]; then \
 		mkdir -p $(FW_DIR); \
 		for lib in libavutil libavcodec libavformat libswscale libswresample; do \

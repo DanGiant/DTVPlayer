@@ -31,6 +31,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)toggleFullscreen;
 @property (nonatomic, readonly, getter=isFullscreen) BOOL fullscreen;
 
+/// NO while playing radio (audio-only): disables fullscreen / aspect menu and double-click FS.
+@property (nonatomic, assign) BOOL videoControlsEnabled;
+
 @end
 
 NS_ASSUME_NONNULL_END
