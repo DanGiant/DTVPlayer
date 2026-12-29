@@ -131,6 +131,9 @@ static const int kAudioQueueBufferCount = 6;
     uint64_t _audioUnderruns;
     uint64_t _audioDropChunks;
     uint64_t _audioDeferVideo; /* video pkts skipped to protect PCM watermark */
+    uint64_t _audioSyncSkips;  /* pkts dropped while waiting for MP2/ADTS sync */
+    uint64_t _audioSyncRecover;/* times we resumed after sync */
+    BOOL _audioSkipUntilSync;  /* after Invalid data: wait for frame sync */
     int _audioLastErr;
     int _audioPeakQueue;
 }
@@ -601,6 +604,8 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
     _audioSetupAt = CFAbsoluteTimeGetCurrent();
     _audioSendFail = _audioRecvFail = _audioUnderruns = _audioDropChunks = 0;
     _audioDeferVideo = 0;
+    _audioSyncSkips = _audioSyncRecover = 0;
+    _audioSkipUntilSync = NO;
     _audioLastErr = 0;
     _audioPeakQueue = 0;
 
@@ -1152,6 +1157,55 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
     return got > 0;
 }
 
+/**
+ * Find MPEG-1/2 Layer I/II/III frame sync (0xFFE..). Returns byte offset or -1.
+ * Used after Invalid data so we do not flush/spam the decoder until a clean header.
+ */
+static int mpeg_audio_sync_offset(const uint8_t *data, int size) {
+    if (!data || size < 4) return -1;
+    int lim = size - 3;
+    if (lim > 512) lim = 512;
+    for (int i = 0; i < lim; i++) {
+        if (data[i] != 0xFF) continue;
+        if ((data[i + 1] & 0xE0) != 0xE0) continue;          /* 11-bit sync */
+        int layer = (data[i + 1] >> 1) & 0x03;
+        if (layer == 0) continue;                             /* reserved */
+        int br = (data[i + 2] >> 4) & 0x0F;
+        if (br == 0x0F) continue;                             /* bad bitrate */
+        int sr = (data[i + 2] >> 2) & 0x03;
+        if (sr == 0x03) continue;                             /* bad sample rate */
+        return i;
+    }
+    return -1;
+}
+
+/** ADTS AAC sync (12-bit 0xFFF, layer bits 00). */
+static int aac_adts_sync_offset(const uint8_t *data, int size) {
+    if (!data || size < 7) return -1;
+    int lim = size - 6;
+    if (lim > 512) lim = 512;
+    for (int i = 0; i < lim; i++) {
+        if (data[i] != 0xFF) continue;
+        if ((data[i + 1] & 0xF6) != 0xF0) continue; /* sync + layer=0 */
+        return i;
+    }
+    return -1;
+}
+
+static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int size) {
+    switch (codecId) {
+        case AV_CODEC_ID_MP1:
+        case AV_CODEC_ID_MP2:
+        case AV_CODEC_ID_MP3:
+            return mpeg_audio_sync_offset(data, size);
+        case AV_CODEC_ID_AAC:
+            return aac_adts_sync_offset(data, size);
+        default:
+            /* Unknown / LATM / PCM — assume PES already frame-aligned. */
+            return (data && size > 0) ? 0 : -1;
+    }
+}
+
 - (void)drainAudioFrames:(AVCodecContext *)actx
                   aframe:(AVFrame *)aframe
             decodeErrors:(int *)decodeErrors {
@@ -1164,6 +1218,8 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
             (*decodeErrors)++;
             _audioRecvFail++;
             _audioLastErr = rret;
+            if (rret == AVERROR_INVALIDDATA)
+                _audioSkipUntilSync = YES; /* resync on next clean header */
             if ((_audioRecvFail % 20) == 1) {
                 char errbuf[64];
                 av_strerror(rret, errbuf, sizeof(errbuf));
@@ -1196,20 +1252,54 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
                     actx:(AVCodecContext *)actx
                   aframe:(AVFrame *)aframe
             decodeErrors:(int *)decodeErrors {
-    if (!actx || !_swr) return;
+    if (!actx || !_swr || !pkt) return;
+
+    /*
+     * After Invalid data: do not keep flushing (destroys MP2 state / widens gaps).
+     * Drop packets until a frame sync word appears, then flush once and resume.
+     */
+    AVPacket *sendPkt = pkt;
+    AVPacket *trimmed = NULL;
+    if (_audioSkipUntilSync) {
+        int off = audio_es_sync_offset(actx->codec_id, pkt->data, pkt->size);
+        if (off < 0) {
+            _audioSyncSkips++;
+            return;
+        }
+        avcodec_flush_buffers(actx);
+        _audioSkipUntilSync = NO;
+        _audioSyncRecover++;
+        if ((_audioSyncRecover % 10) == 1) {
+            [self emitDevLog:[NSString stringWithFormat:
+                              @"[audio] sync recover #%llu off=%d skips=%llu codec=%d",
+                              (unsigned long long)_audioSyncRecover, off,
+                              (unsigned long long)_audioSyncSkips,
+                              (int)actx->codec_id]];
+        }
+        if (off > 0) {
+            trimmed = av_packet_clone(pkt);
+            if (!trimmed) return;
+            trimmed->data += off;
+            trimmed->size -= off;
+            sendPkt = trimmed;
+        }
+    }
+
     for (int attempt = 0; attempt < 4; attempt++) {
-        int sret = avcodec_send_packet(actx, pkt);
+        int sret = avcodec_send_packet(actx, sendPkt);
         if (sret == 0) {
             [self drainAudioFrames:actx aframe:aframe decodeErrors:decodeErrors];
+            if (trimmed) av_packet_free(&trimmed);
             return;
         }
         if (sret == AVERROR(EAGAIN)) {
-            /* Drain decoder output then retry the same packet. */
             [self drainAudioFrames:actx aframe:aframe decodeErrors:decodeErrors];
             continue;
         }
-        if (sret == AVERROR_EOF)
+        if (sret == AVERROR_EOF) {
+            if (trimmed) av_packet_free(&trimmed);
             return;
+        }
         (*decodeErrors)++;
         _audioSendFail++;
         _audioLastErr = sret;
@@ -1218,19 +1308,25 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
             av_strerror(sret, errbuf, sizeof(errbuf));
             [self emitDevLog:[NSString stringWithFormat:
                               @"[audio] sendFail #%llu: %s size=%d",
-                              (unsigned long long)_audioSendFail, errbuf, pkt ? pkt->size : 0]];
+                              (unsigned long long)_audioSendFail, errbuf, sendPkt->size]];
         }
-        if ((*decodeErrors % kDecoderFlushEveryNErrors) == 0)
+        if (sret == AVERROR_INVALIDDATA) {
+            /* Soft recovery: wait for next sync; flush only then (above). */
+            _audioSkipUntilSync = YES;
+        } else if ((*decodeErrors % (kDecoderFlushEveryNErrors * 2)) == 0) {
+            /* Non-INVALIDDATA: rare flush only. */
             avcodec_flush_buffers(actx);
+        }
+        if (trimmed) av_packet_free(&trimmed);
         return;
     }
-    /* Still EAGAIN after drain retries — packet dropped to avoid stall. */
     _audioSendFail++;
     if ((_audioSendFail % 20) == 1) {
         [self emitDevLog:[NSString stringWithFormat:
                           @"[audio] send EAGAIN give-up size=%d",
-                          pkt ? pkt->size : 0]];
+                          sendPkt->size]];
     }
+    if (trimmed) av_packet_free(&trimmed);
 }
 
 #pragma mark - Playback
@@ -2187,13 +2283,17 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
                     }
                     [self emitDevLog:[NSString stringWithFormat:
                         @"[audio] run=%d q=%d peak=%d pcm=%.0fms underrun=%llu drop=%llu "
-                        @"sendFail=%llu recvFail=%llu deferV=%llu aErr=%d last=%s",
+                        @"sendFail=%llu recvFail=%llu deferV=%llu "
+                        @"syncSkip=%llu syncOK=%llu waitSync=%d aErr=%d last=%s",
                         _audioRunning ? 1 : 0, qDepth, _audioPeakQueue, pcmMs,
                         (unsigned long long)_audioUnderruns,
                         (unsigned long long)_audioDropChunks,
                         (unsigned long long)_audioSendFail,
                         (unsigned long long)_audioRecvFail,
                         (unsigned long long)_audioDeferVideo,
+                        (unsigned long long)_audioSyncSkips,
+                        (unsigned long long)_audioSyncRecover,
+                        _audioSkipUntilSync ? 1 : 0,
                         audioDecodeErrors, aerr]];
                 }
                 lastStatusAt = now;
@@ -2271,8 +2371,13 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
                 ret == AVERROR_INVALIDDATA || ret == AVERROR(EINVAL)) {
                 if (vctx && (consecutiveReadErrors % kDecoderFlushEveryNErrors) == 0)
                     avcodec_flush_buffers(vctx);
-                if (actx && (consecutiveReadErrors % kDecoderFlushEveryNErrors) == 0)
-                    avcodec_flush_buffers(actx);
+                /* Audio: prefer sync-wait over repeated flush (MP2 bit-reservoir). */
+                if (actx) {
+                    if (ret == AVERROR_INVALIDDATA || ret == AVERROR(EINVAL))
+                        _audioSkipUntilSync = YES;
+                    else if ((consecutiveReadErrors % (kDecoderFlushEveryNErrors * 2)) == 0)
+                        avcodec_flush_buffers(actx);
+                }
 
                 if (consecutiveReadErrors == kReadErrorSoftLimit ||
                     consecutiveReadErrors == kReadErrorHardLimit) {
