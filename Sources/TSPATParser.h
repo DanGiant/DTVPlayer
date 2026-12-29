@@ -44,6 +44,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// Human-readable dump of every ES in a PMT (stream_type + PID + descriptors).
 + (NSString *)describePMT:(NSData *)pmt;
 
+/// SDT map: @{ @(serviceId): @{ @"name": NSString, @"type": @(service_type) } }.
++ (NSDictionary<NSNumber *, NSDictionary *> *)serviceInfoFromSDT:(NSData *)ts;
+
+/// YES for synthetic fallbacks like "节目 1 (SID …)" / "广播 1 (SID …)".
++ (BOOL)isPlaceholderChannelName:(NSString *)name;
+
 @end
 
 NS_ASSUME_NONNULL_END

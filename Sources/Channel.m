@@ -15,33 +15,37 @@
 }
 
 - (BOOL)isRadio {
-    /* ETSI EN 300 468 service_type */
+    /* PMT wins: Chinese DTMB SDT often tags CNR/radio as service_type=TV. */
+    if (self.videoPid == 0 && self.audioPid > 0)
+        return YES;
+    if (self.videoPid > 0)
+        return NO;
+    /* No ES yet — fall back to ETSI EN 300 468 service_type */
     switch (self.serviceType) {
         case 0x02: /* digital radio */
         case 0x07: /* FM radio */
         case 0x0A: /* advanced codec digital radio */
             return YES;
-        case 0x01: /* digital TV */
-        case 0x16: /* advanced codec digital SD TV */
-        case 0x19: /* advanced codec digital HD TV */
-        case 0x1F: /* HEVC digital TV */
-        case 0x20: /* HEVC UHD */
-            return NO;
         default:
-            break;
+            return NO;
     }
-    /* No SDT type: audio-only PMT ⇒ radio; video PID ⇒ TV */
-    if (self.videoPid > 0)
-        return NO;
-    return self.audioPid > 0;
 }
 
 - (BOOL)isTelevision {
     if (self.isRadio)
         return NO;
-    return self.videoPid > 0 || self.serviceType == 0x01 ||
-           self.serviceType == 0x16 || self.serviceType == 0x19 ||
-           self.serviceType == 0x1F || self.serviceType == 0x20;
+    if (self.videoPid > 0)
+        return YES;
+    switch (self.serviceType) {
+        case 0x01: /* digital TV */
+        case 0x16: /* advanced codec digital SD TV */
+        case 0x19: /* advanced codec digital HD TV */
+        case 0x1F: /* HEVC digital TV */
+        case 0x20: /* HEVC UHD */
+            return YES;
+        default:
+            return NO;
+    }
 }
 
 - (NSString *)mediaKindLabel {

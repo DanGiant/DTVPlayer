@@ -39,7 +39,32 @@ typedef struct {
     uint64_t usbTimeouts;
     uint64_t usbIOErrors;
     uint64_t bytesDroppedFilter;
+    /* Rolling raw TS for live SDT name recovery (heap; not stack). */
+    uint8_t *psiRing;
+    int psiCap;
+    int psiLen;
 } AVIOOpaque;
+
+static void psi_ring_append(AVIOOpaque *o, const uint8_t *data, int len) {
+    if (!o || !o->psiRing || o->psiCap <= 0 || !data || len <= 0)
+        return;
+    if (len >= o->psiCap) {
+        memcpy(o->psiRing, data + (len - o->psiCap), (size_t)o->psiCap);
+        o->psiLen = o->psiCap;
+        return;
+    }
+    if (o->psiLen + len > o->psiCap) {
+        int drop = o->psiLen + len - o->psiCap;
+        if (drop < o->psiLen) {
+            memmove(o->psiRing, o->psiRing + drop, (size_t)(o->psiLen - drop));
+            o->psiLen -= drop;
+        } else {
+            o->psiLen = 0;
+        }
+    }
+    memcpy(o->psiRing + o->psiLen, data, (size_t)len);
+    o->psiLen += len;
+}
 
 static int avio_pid_allowed(const AVIOOpaque *o, uint16_t pid) {
     if (!o || !o->filterEnable) return 1;
@@ -383,6 +408,8 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
         if (n > 0) {
             o->consecutiveIOErrors = 0;
             o->bytesFromUSB += (uint64_t)n;
+            /* Tap raw USB for SDT — before PID filter / demux consume. */
+            psi_ring_append(o, raw, n);
             int emit = copy_aligned_ts(o, buf, buf_size, raw, n);
             if (emit > 0) {
                 o->bytesToDemux += (uint64_t)emit;
@@ -1093,10 +1120,22 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
     /* Do NOT PID-filter at AVIO: dropping 90%+ of the mux starves demux and can
        stall the USB bulk pipe (USB rate → 0). Selection is done via AVDISCARD. */
     opaque.filterEnable = 0;
+    /* Live SDT recovery — keep ~1.5s of TS at ~2MB/s for sparse SDT. */
+    if (!preview) {
+        opaque.psiCap = 1536 * 1024;
+        opaque.psiRing = (uint8_t *)malloc((size_t)opaque.psiCap);
+        opaque.psiLen = 0;
+        if (!opaque.psiRing)
+            opaque.psiCap = 0;
+    }
 
     /* Larger AVIO buffer helps absorb USB jitter under weak signal */
     uint8_t *iobuf = av_malloc(188 * 128);
-    if (!iobuf) return;
+    if (!iobuf) {
+        free(opaque.psiRing);
+        opaque.psiRing = NULL;
+        return;
+    }
 
     AVIOContext *avio = avio_alloc_context(iobuf, 188 * 128, 0, &opaque, avio_read_packet, NULL, NULL);
     if (!avio) {
@@ -1618,6 +1657,8 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
     MosaicDiag mosaic = {0};
     mosaic.lastPts = AV_NOPTS_VALUE;
     MosaicDiag mosaicMark = {0}; /* snapshot for 1Hz deltas */
+    CFAbsoluteTime lastSDTCheck = 0;
+    BOOL sdtNamesPublished = NO;
     mosaicMark.lastPts = AV_NOPTS_VALUE;
     int lastResyncMark = 0;
     CFAbsoluteTime lastStatusAt = CFAbsoluteTimeGetCurrent();
@@ -1800,6 +1841,47 @@ static NSString *mosaic_verdict(const MosaicDiag *d, uint64_t dResync, uint64_t 
                 lastFramesShown = framesShown;
                 lastResyncMark = opaque.totalResyncs;
                 mosaicMark = mosaic;
+
+                /* Live SDT: fix placeholder / wrong scan names from the mux. */
+                if (!preview && opaque.psiRing && opaque.psiLen >= 188 * 64 &&
+                    (now - lastSDTCheck) >= 2.0 &&
+                    (!sdtNamesPublished || (now - playStart) < 30.0)) {
+                    lastSDTCheck = now;
+                    NSData *psi = [NSData dataWithBytes:opaque.psiRing
+                                                 length:(NSUInteger)opaque.psiLen];
+                    NSDictionary *sdt = [TSPATParser serviceInfoFromSDT:psi];
+                    if (sdt.count > 0) {
+                        BOOL useful = NO;
+                        for (NSNumber *sid in sdt) {
+                            NSString *nm = sdt[sid][@"name"];
+                            if (nm.length > 0) { useful = YES; break; }
+                        }
+                        if (useful) {
+                            sdtNamesPublished = YES;
+                            uint32_t freq = channel.frequencyHz;
+                            [self emitDevLog:[NSString stringWithFormat:
+                                              @"播放中 SDT 解析到 %lu 个台名，回写搜台结果",
+                                              (unsigned long)sdt.count]];
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if ([self.delegate respondsToSelector:
+                                     @selector(player:didUpdateServiceInfo:frequencyHz:)]) {
+                                    [self.delegate player:self
+                                    didUpdateServiceInfo:sdt
+                                             frequencyHz:freq];
+                                }
+                            });
+                            NSString *mine = sdt[@(channel.serviceId)][@"name"];
+                            if (mine.length > 0 &&
+                                ([TSPATParser isPlaceholderChannelName:channel.name] ||
+                                 ![channel.name isEqualToString:mine])) {
+                                channel.name = mine;
+                                self.currentChannel = channel;
+                                [self emitUserLog:[NSString stringWithFormat:
+                                                   @"台名已更新：%@", mine]];
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2270,6 +2352,8 @@ cleanup_codecs:
 
 cleanup:
     avformat_close_input(&fmt);
+    free(opaque.psiRing);
+    opaque.psiRing = NULL;
     return;
 
 cleanup_avio_only:
@@ -2278,6 +2362,8 @@ cleanup_avio_only:
         avio_context_free(&avio);
     }
     if (fmt) avformat_free_context(fmt);
+    free(opaque.psiRing);
+    opaque.psiRing = NULL;
 }
 
 @end

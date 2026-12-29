@@ -87,7 +87,10 @@
                         ch.videoPid = 0;
                         scrubbed = YES;
                     }
-                    if (ch.serviceType == 0 && ch.videoPid == 0 && ch.audioPid > 0) {
+                    /* Audio-only is radio even if an older scan stored SDT type=TV. */
+                    if (ch.videoPid == 0 && ch.audioPid > 0 &&
+                        ch.serviceType != 0x02 && ch.serviceType != 0x07 &&
+                        ch.serviceType != 0x0A) {
                         ch.serviceType = 0x02; /* digital radio */
                         scrubbed = YES;
                     }

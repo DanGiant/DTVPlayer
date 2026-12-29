@@ -226,6 +226,12 @@
             /* Settle after lock — first TS after tune is often unsynced garbage.
              * HD muxes need a longer settle; CA lock ≠ PSI ready. */
             usleep(700000);
+            /* Re-read RF after AGC settles — immediate post-tune strength is often 0. */
+            if ([self.deviceManager readStatus:&st]) {
+                strength = st.strength;
+                snr = st.snr;
+                if (st.lock) locked = YES;
+            }
             [self flushTSBuffer];
 
             NSData *tsCache = [self captureTSForParse:768 * 1024
@@ -233,6 +239,13 @@
                                             maxRounds:8
                                          requireESPid:YES];
             if (self.stopRequested) break;
+
+            /* Final RF sample for the mux/channel list (after TS flowing). */
+            if ([self.deviceManager readStatus:&st]) {
+                if (st.strength > strength) strength = st.strength;
+                if (st.snr > snr) snr = st.snr;
+                if (st.lock) locked = YES;
+            }
 
             BOOL likelyTS = [TSPATParser isLikelyMPEGTS:tsCache];
             NSArray<Channel *> *services = likelyTS

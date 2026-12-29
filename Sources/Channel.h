@@ -17,9 +17,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) uint16_t snr;            /* relative */
 @property (nonatomic, assign) BOOL locked;
 
-/// Digital radio (SDT type or audio-only PMT). TV with unresolved video is not radio.
+/// Digital radio: audio-only PMT (preferred) or SDT radio type. SDT "TV" alone does not override.
 @property (nonatomic, readonly, getter=isRadio) BOOL radio;
-/// Convenience: has a video ES PID from scan/PMT.
+/// Television: has video ES, or SDT TV type when not audio-only.
 @property (nonatomic, readonly, getter=isTelevision) BOOL television;
 
 - (instancetype)initWithFrequencyHz:(uint32_t)freq name:(NSString *)name;

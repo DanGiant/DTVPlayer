@@ -15,6 +15,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)player:(TSPlayer *)player statusMessage:(NSString *)message;
 /// Console log. `level` == Developer lines are hidden when the UI is in user mode.
 - (void)player:(TSPlayer *)player didAppendLog:(NSString *)line level:(DTVLogLevel)level;
+/// Live SDT names/types discovered while playing (same RF mux). Keys are @(serviceId).
+/// `types` values are @(service_type); may be empty if only names were present.
+- (void)player:(TSPlayer *)player
+didUpdateServiceInfo:(NSDictionary<NSNumber *, NSDictionary *> *)info
+    frequencyHz:(uint32_t)frequencyHz;
 @end
 
 @interface TSPlayer : NSObject

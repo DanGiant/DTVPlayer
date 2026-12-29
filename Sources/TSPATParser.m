@@ -326,6 +326,11 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
     return map;
 }
 
++ (BOOL)isPlaceholderChannelName:(NSString *)name {
+    if (name.length == 0) return YES;
+    return [name hasPrefix:@"节目 "] || [name hasPrefix:@"广播 "];
+}
+
 + (BOOL)sdtServiceTypeIsRadio:(uint8_t)t {
     return (t == 0x02 || t == 0x07 || t == 0x0A);
 }
@@ -795,8 +800,8 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
         NSDictionary *sdt = sdtInfo[@(sid)];
         uint8_t serviceType = (uint8_t)[sdt[@"type"] unsignedIntValue];
         NSString *name = sdt[@"name"];
-        BOOL radio = [self sdtServiceTypeIsRadio:serviceType] ||
-                     (videoPid == 0 && audioPid > 0);
+        BOOL radio = (videoPid == 0 && audioPid > 0) ||
+                     [self sdtServiceTypeIsRadio:serviceType];
         if (name.length == 0) {
             name = radio
                 ? [NSString stringWithFormat:@"广播 %d (SID %u)", index, sid]
@@ -809,7 +814,10 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
         c.pmtPid = pmtPid;
         c.videoPid = videoPid;
         c.audioPid = audioPid;
-        c.serviceType = serviceType;
+        /* Audio-only ⇒ force radio type even when SDT wrongly says TV (CNR etc.). */
+        c.serviceType = radio ? (serviceType == 0 ? (uint8_t)0x02 : serviceType) : serviceType;
+        if (radio && ![self sdtServiceTypeIsRadio:c.serviceType])
+            c.serviceType = 0x02;
         c.signalStrength = strength;
         c.snr = snr;
         c.locked = YES;
@@ -835,14 +843,18 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
             return viaFF;
     }
 
-    /* Fill missing SDT service_type onto any path (native or FFmpeg). */
+    /* Fill missing SDT fields; never let SDT "TV" override audio-only radio. */
     if (sdtInfo.count > 0) {
         for (Channel *c in result) {
             NSDictionary *sdt = sdtInfo[@(c.serviceId)];
             if (!sdt) continue;
             uint8_t t = (uint8_t)[sdt[@"type"] unsignedIntValue];
-            if (t > 0 && c.serviceType == 0)
+            if (c.videoPid == 0 && c.audioPid > 0) {
+                if (![self sdtServiceTypeIsRadio:c.serviceType])
+                    c.serviceType = 0x02;
+            } else if (t > 0 && c.serviceType == 0) {
                 c.serviceType = t;
+            }
             NSString *n = sdt[@"name"];
             if (n.length > 0 && ([c.name hasPrefix:@"节目 "] || [c.name hasPrefix:@"广播 "]))
                 c.name = n;
@@ -993,8 +1005,8 @@ static int64_t tspat_mem_seek(void *opaque, int64_t offset, int whence) {
             if (e && e->value && e->value[0])
                 name = @(e->value);
         }
-        BOOL radio = [self sdtServiceTypeIsRadio:serviceType] ||
-                     (videoPid == 0 && audioPid > 0);
+        BOOL radio = (videoPid == 0 && audioPid > 0) ||
+                     [self sdtServiceTypeIsRadio:serviceType];
         if (name.length == 0) {
             name = radio
                 ? [NSString stringWithFormat:@"广播 %d (SID %u)", index, sid]
@@ -1008,6 +1020,8 @@ static int64_t tspat_mem_seek(void *opaque, int64_t offset, int whence) {
         c.videoPid = videoPid;
         c.audioPid = audioPid;
         c.serviceType = serviceType;
+        if (radio && ![self sdtServiceTypeIsRadio:c.serviceType])
+            c.serviceType = 0x02;
         c.signalStrength = strength;
         c.snr = snr;
         c.locked = YES;

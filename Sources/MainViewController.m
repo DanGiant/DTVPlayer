@@ -3,6 +3,7 @@
 #import "ChannelStore.h"
 #import "ChannelScanner.h"
 #import "TSPlayer.h"
+#import "TSPATParser.h"
 #import "VideoView.h"
 #import "Channel.h"
 #import "FrequencyMux.h"
@@ -888,6 +889,56 @@ objectValueForTableColumn:(NSTableColumn *)tableColumn
 
 - (void)player:(TSPlayer *)player didAppendLog:(NSString *)line level:(DTVLogLevel)level {
     [self appendLog:line level:level];
+}
+
+- (void)player:(TSPlayer *)player
+didUpdateServiceInfo:(NSDictionary<NSNumber *, NSDictionary *> *)info
+    frequencyHz:(uint32_t)frequencyHz {
+    if (info.count == 0 || frequencyHz == 0) return;
+
+    NSUInteger updated = 0;
+    NSMutableArray<FrequencyMux *> *muxes =
+        [self.displayMuxes mutableCopy] ?: [NSMutableArray array];
+    for (FrequencyMux *mux in muxes) {
+        if (mux.frequencyHz != frequencyHz) continue;
+        for (Channel *ch in mux.channels) {
+            NSDictionary *sdt = info[@(ch.serviceId)];
+            if (![sdt isKindOfClass:[NSDictionary class]]) continue;
+            NSString *name = sdt[@"name"];
+            uint8_t typ = (uint8_t)[sdt[@"type"] unsignedIntValue];
+            BOOL changed = NO;
+            if (name.length > 0 &&
+                ([TSPATParser isPlaceholderChannelName:ch.name] ||
+                 ![ch.name isEqualToString:name])) {
+                ch.name = name;
+                changed = YES;
+            }
+            if (typ > 0) {
+                /* Keep audio-only as radio even if SDT says TV. */
+                if (ch.videoPid == 0 && ch.audioPid > 0) {
+                    if (ch.serviceType != 0x02 && ch.serviceType != 0x07 &&
+                        ch.serviceType != 0x0A) {
+                        ch.serviceType = 0x02;
+                        changed = YES;
+                    }
+                } else if (ch.serviceType != typ) {
+                    ch.serviceType = typ;
+                    changed = YES;
+                }
+            }
+            if (changed) updated++;
+        }
+        break;
+    }
+    if (updated == 0) return;
+
+    self.displayMuxes = muxes;
+    [self.channelStore replaceAllMuxes:muxes];
+    [self.channelStore save];
+    [self reloadOutline];
+    [self appendUserLog:[NSString stringWithFormat:
+                         @"已根据播放中 SDT 更新 %lu 个台名（%.0f MHz）",
+                         (unsigned long)updated, frequencyHz / 1e6]];
 }
 
 @end
