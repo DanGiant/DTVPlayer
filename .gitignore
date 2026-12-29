@@ -1,0 +1,9 @@
+build/
+*.o
+*.dSYM/
+.DS_Store
+*.ts
+xcuserdata/
+*.xcuserstate
+DerivedData/
+vendor/ffmpeg-prefix/
