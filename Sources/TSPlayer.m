@@ -87,6 +87,10 @@ static int avio_interrupt_cb(void *opaque) {
     return playback_should_abort((const AVIOOpaque *)opaque);
 }
 
+/* Defined later; needed by AudioQueue prebuffer / video-defer helpers. */
+static UInt32 audio_fill_buffer(TSPlayer *selfRef, AudioQueueBufferRef buf);
+static BOOL avs_es_has_rap(const uint8_t *data, int size);
+
 @interface TSPlayer ()
 @property (nonatomic, strong) DeviceManager *deviceManager;
 @property (nonatomic, assign, readwrite, getter=isPlaying) BOOL playing;
@@ -98,14 +102,37 @@ static int avio_interrupt_cb(void *opaque) {
 @property (nonatomic, assign) BOOL abortRequested; /* sticky cancel for scan stop */
 @end
 
+static const double kAudioPrebufferSec = 0.20;  /* start AQ after ~200 ms PCM */
+static const double kAudioWatermarkSec = 0.10;  /* defer non-RAP video below ~100 ms */
+static const double kAudioPrebufferTimeoutSec = 1.5;
+static const int kAudioQueueBufferCount = 6;
+
 @implementation TSPlayer {
     AudioQueueRef _audioQueue;
+    AudioQueueBufferRef _aqBuffers[8];
+    int _aqBufferCount;
+    BOOL _audioRunning;          /* AudioQueueStart issued */
+    int _audioPrebufferBytes;    /* bytes to gather before start */
+    int _audioWatermarkBytes;    /* steady-state low-water mark */
+    CFAbsoluteTime _audioSetupAt;
     SwrContext *_swr;
     int _audioSampleRate;
     int _audioChannels;
     NSMutableArray<NSData *> *_pcmQueue;
     NSLock *_pcmLock;
+    NSMutableData *_pcmCarry; /* leftover when AQ buffer is smaller than a PCM chunk */
     int _stopFlag;
+    /* Display aspect from bitstream (AVS/MPEG). 0 ⇒ unknown / use pixel ratio. */
+    CGFloat _streamDar;
+    int _streamDarCode;
+    /* Audio path diagnostics (reset each playback). */
+    uint64_t _audioSendFail;
+    uint64_t _audioRecvFail;
+    uint64_t _audioUnderruns;
+    uint64_t _audioDropChunks;
+    uint64_t _audioDeferVideo; /* video pkts skipped to protect PCM watermark */
+    int _audioLastErr;
+    int _audioPeakQueue;
 }
 
 - (instancetype)initWithDeviceManager:(DeviceManager *)deviceManager {
@@ -115,6 +142,7 @@ static int avio_interrupt_cb(void *opaque) {
         _playQueue = dispatch_queue_create("com.dcdtv.player", DISPATCH_QUEUE_SERIAL);
         _pcmQueue = [NSMutableArray array];
         _pcmLock = [[NSLock alloc] init];
+        _pcmCarry = [NSMutableData data];
 #if LIBAVFORMAT_VERSION_MAJOR < 58
         av_register_all();
 #endif
@@ -491,17 +519,90 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
     });
 }
 
+- (NSUInteger)pcmQueuedBytes {
+    [_pcmLock lock];
+    NSUInteger n = _pcmCarry.length;
+    for (NSData *d in _pcmQueue)
+        n += d.length;
+    [_pcmLock unlock];
+    return n;
+}
+
+/** Skip cavs work while prebuffering / below watermark (keep RAP so video can recover). */
+- (BOOL)shouldDeferVideoPacket:(AVPacket *)pkt {
+    if (!_audioQueue || !_swr) return NO;
+    NSUInteger have = [self pcmQueuedBytes];
+    if (!_audioRunning) {
+        /* Hold all video until AQ starts (or timeout forces start). */
+        return YES;
+    }
+    if (_audioWatermarkBytes <= 0 || have >= (NSUInteger)_audioWatermarkBytes)
+        return NO;
+    if (pkt && pkt->data && pkt->size > 0 &&
+        ((pkt->flags & AV_PKT_FLAG_KEY) || avs_es_has_rap(pkt->data, pkt->size)))
+        return NO;
+    return YES;
+}
+
+- (void)startAudioQueueIfReady:(BOOL)force {
+    if (_audioRunning || !_audioQueue || _aqBufferCount <= 0) return;
+    NSUInteger have = [self pcmQueuedBytes];
+    if (!force && have < (NSUInteger)_audioPrebufferBytes)
+        return;
+    if (have == 0 && !force)
+        return;
+
+    for (int i = 0; i < _aqBufferCount; i++) {
+        AudioQueueBufferRef b = _aqBuffers[i];
+        if (!b) continue;
+        UInt32 filled = audio_fill_buffer(self, b);
+        if (filled == 0) {
+            /* Still dry — prime a short silence so Start does not fail empty. */
+            int ch = _audioChannels > 0 ? _audioChannels : 1;
+            UInt32 bpf = (UInt32)(2 * ch);
+            UInt32 pad = b->mAudioDataBytesCapacity / 4;
+            if (bpf) pad -= (pad % bpf);
+            if (pad < bpf) pad = bpf;
+            memset(b->mAudioData, 0, pad);
+            filled = pad;
+        }
+        b->mAudioDataByteSize = filled;
+        AudioQueueEnqueueBuffer(_audioQueue, b, 0, NULL);
+    }
+    AudioQueueSetParameter(_audioQueue, kAudioQueueParam_Volume, 1.0);
+    OSStatus st = AudioQueueStart(_audioQueue, NULL);
+    _audioRunning = (st == noErr);
+    double ms = (_audioSampleRate > 0 && _audioChannels > 0)
+        ? (1000.0 * (double)have / (double)(_audioSampleRate * _audioChannels * 2))
+        : 0;
+    [self emitDevLog:[NSString stringWithFormat:
+                      @"AudioQueue Start %@ (PCM≈%.0f ms, force=%d, st=%d)",
+                      _audioRunning ? @"ok" : @"fail", ms, force ? 1 : 0, (int)st]];
+}
+
 - (void)setupAudioQueueRate:(int)rate channels:(int)channels {
     if (_audioQueue) {
         AudioQueueStop(_audioQueue, true);
         AudioQueueDispose(_audioQueue, true);
         _audioQueue = NULL;
     }
+    _aqBufferCount = 0;
+    _audioRunning = NO;
     [_pcmLock lock];
     [_pcmQueue removeAllObjects];
+    [_pcmCarry setLength:0];
     [_pcmLock unlock];
     _audioSampleRate = rate;
     _audioChannels = channels;
+    _audioPrebufferBytes = (int)(rate * channels * 2 * kAudioPrebufferSec);
+    _audioWatermarkBytes = (int)(rate * channels * 2 * kAudioWatermarkSec);
+    if (_audioPrebufferBytes < 8192) _audioPrebufferBytes = 8192;
+    if (_audioWatermarkBytes < 4096) _audioWatermarkBytes = 4096;
+    _audioSetupAt = CFAbsoluteTimeGetCurrent();
+    _audioSendFail = _audioRecvFail = _audioUnderruns = _audioDropChunks = 0;
+    _audioDeferVideo = 0;
+    _audioLastErr = 0;
+    _audioPeakQueue = 0;
 
     AudioStreamBasicDescription desc = {0};
     desc.mSampleRate = rate;
@@ -519,34 +620,97 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
         [self emitStatus:[NSString stringWithFormat:@"AudioQueue 创建失败: %d", (int)st]];
         return;
     }
-    UInt32 bufSize = 4096 * (UInt32)channels;
-    for (int i = 0; i < 4; i++) {
+    /* ~43 ms @ 48 kHz stereo — large enough for one MP2/AAC frame after resample. */
+    UInt32 frames = 2048;
+    UInt32 bufSize = frames * (UInt32)channels * 2;
+    _aqBufferCount = 0;
+    for (int i = 0; i < kAudioQueueBufferCount; i++) {
         AudioQueueBufferRef b = NULL;
-        AudioQueueAllocateBuffer(_audioQueue, bufSize, &b);
-        memset(b->mAudioData, 0, b->mAudioDataBytesCapacity);
-        b->mAudioDataByteSize = bufSize / 4;
-        AudioQueueEnqueueBuffer(_audioQueue, b, 0, NULL);
+        if (AudioQueueAllocateBuffer(_audioQueue, bufSize, &b) != noErr || !b)
+            break;
+        _aqBuffers[i] = b;
+        _aqBufferCount++;
     }
-    AudioQueueStart(_audioQueue, NULL);
+    /* Do not Start yet — wait for PCM prebuffer (or timeout). */
+    [self emitDevLog:[NSString stringWithFormat:
+                      @"AudioQueue ready %d Hz ch=%d buf=%u B ×%d (prebuffer %.0f ms, watermark %.0f ms)",
+                      rate, channels, (unsigned)bufSize, _aqBufferCount,
+                      kAudioPrebufferSec * 1000.0, kAudioWatermarkSec * 1000.0]];
+}
+
+/** Fill one AQ buffer from carry + queued PCM chunks (may split oversized chunks). */
+static UInt32 audio_fill_buffer(TSPlayer *selfRef, AudioQueueBufferRef buf) {
+    UInt32 cap = buf->mAudioDataBytesCapacity;
+    UInt32 bpf = 4; /* fallback stereo S16 */
+    if (selfRef->_audioChannels > 0)
+        bpf = (UInt32)(2 * selfRef->_audioChannels);
+    /* Keep splits on sample-frame boundaries to avoid clicks. */
+    if (bpf > 0 && cap >= bpf)
+        cap -= (cap % bpf);
+    UInt32 filled = 0;
+    uint8_t *dst = (uint8_t *)buf->mAudioData;
+
+    [selfRef->_pcmLock lock];
+    /* Drain leftover from previous oversized chunk first */
+    if (selfRef->_pcmCarry.length > 0) {
+        if (selfRef->_pcmCarry.length < bpf) {
+            /* Misaligned crumb — drop rather than stuck-carry forever. */
+            [selfRef->_pcmCarry setLength:0];
+        } else {
+            NSUInteger n = MIN((NSUInteger)cap, selfRef->_pcmCarry.length);
+            n -= (n % bpf);
+            if (n > 0) {
+                memcpy(dst, selfRef->_pcmCarry.bytes, n);
+                filled = (UInt32)n;
+            }
+            if (n < selfRef->_pcmCarry.length) {
+                NSData *rest = [selfRef->_pcmCarry subdataWithRange:NSMakeRange(n, selfRef->_pcmCarry.length - n)];
+                [selfRef->_pcmCarry setData:rest];
+            } else {
+                [selfRef->_pcmCarry setLength:0];
+            }
+        }
+    }
+    while (filled < cap && selfRef->_pcmQueue.count > 0) {
+        NSData *pcm = selfRef->_pcmQueue.firstObject;
+        [selfRef->_pcmQueue removeObjectAtIndex:0];
+        NSUInteger need = (NSUInteger)(cap - filled);
+        need -= (need % bpf);
+        if (need == 0) {
+            /* Capacity left is < 1 frame — put chunk back and stop. */
+            [selfRef->_pcmQueue insertObject:pcm atIndex:0];
+            break;
+        }
+        if (pcm.length <= need) {
+            memcpy(dst + filled, pcm.bytes, pcm.length);
+            filled += (UInt32)pcm.length;
+        } else {
+            /* Take a frame-aligned prefix; carry the remainder. */
+            NSUInteger take = need;
+            memcpy(dst + filled, pcm.bytes, take);
+            filled += (UInt32)take;
+            [selfRef->_pcmCarry setData:[pcm subdataWithRange:NSMakeRange(take, pcm.length - take)]];
+        }
+    }
+    int qDepth = (int)selfRef->_pcmQueue.count;
+    if (qDepth > selfRef->_audioPeakQueue)
+        selfRef->_audioPeakQueue = qDepth;
+    [selfRef->_pcmLock unlock];
+
+    if (filled == 0) {
+        selfRef->_audioUnderruns++;
+        memset(dst, 0, buf->mAudioDataBytesCapacity);
+        /* Short silence pad — keeps AQ alive without a long mute burst */
+        UInt32 pad = buf->mAudioDataBytesCapacity / 4;
+        pad -= (pad % bpf);
+        return pad > 0 ? pad : bpf;
+    }
+    return filled;
 }
 
 static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef buf) {
     TSPlayer *selfRef = (__bridge TSPlayer *)user;
-    NSData *pcm = nil;
-    [selfRef->_pcmLock lock];
-    if (selfRef->_pcmQueue.count > 0) {
-        pcm = selfRef->_pcmQueue.firstObject;
-        [selfRef->_pcmQueue removeObjectAtIndex:0];
-    }
-    [selfRef->_pcmLock unlock];
-
-    if (pcm.length > 0 && pcm.length <= buf->mAudioDataBytesCapacity) {
-        memcpy(buf->mAudioData, pcm.bytes, pcm.length);
-        buf->mAudioDataByteSize = (UInt32)pcm.length;
-    } else {
-        memset(buf->mAudioData, 0, buf->mAudioDataBytesCapacity);
-        buf->mAudioDataByteSize = buf->mAudioDataBytesCapacity / 8;
-    }
+    buf->mAudioDataByteSize = audio_fill_buffer(selfRef, buf);
     AudioQueueEnqueueBuffer(q, buf, 0, NULL);
 }
 
@@ -555,10 +719,16 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
     NSData *pcm = [NSData dataWithBytes:data length:(NSUInteger)size];
     [_pcmLock lock];
     /* Drop oldest under backlog to avoid latency blow-up when BER causes bursty decode */
-    while (_pcmQueue.count > 48)
+    while (_pcmQueue.count > 64) {
         [_pcmQueue removeObjectAtIndex:0];
+        _audioDropChunks++;
+    }
     [_pcmQueue addObject:pcm];
+    if ((int)_pcmQueue.count > _audioPeakQueue)
+        _audioPeakQueue = (int)_pcmQueue.count;
     [_pcmLock unlock];
+    if (!_audioRunning)
+        [self startAudioQueueIfReady:NO];
 }
 
 - (void)teardownAudio {
@@ -567,12 +737,15 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
         AudioQueueDispose(_audioQueue, true);
         _audioQueue = NULL;
     }
+    _aqBufferCount = 0;
+    _audioRunning = NO;
     if (_swr) {
         swr_free(&_swr);
         _swr = NULL;
     }
     [_pcmLock lock];
     [_pcmQueue removeAllObjects];
+    [_pcmCarry setLength:0];
     [_pcmLock unlock];
 }
 
@@ -689,6 +862,73 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
     ctx->skip_idct = AVDISCARD_DEFAULT;
 }
 
+/**
+ * AVS/AVS+ (and MPEG-2-compatible) aspect_ratio codes → display aspect (DAR).
+ * Code 1 = square samples (DAR = width/height); 2=4:3, 3=16:9, 4=2.21:1.
+ * FFmpeg cavs reads this field but never exports sample_aspect_ratio.
+ */
+static CGFloat dar_from_aspect_code(int code, int width, int height) {
+    if (width <= 0 || height <= 0) return 0;
+    switch (code) {
+        case 1: return (CGFloat)width / (CGFloat)height;
+        case 2: return 4.0 / 3.0;
+        case 3: return 16.0 / 9.0;
+        case 4: return 2.21;
+        default: return 0;
+    }
+}
+
+/** Parse AVS sequence header (00 00 01 B0) for aspect_ratio + size. Returns YES if found. */
+static BOOL parse_avs_seq_header_dar(const uint8_t *data, int size,
+                                     int *outCode, int *outW, int *outH) {
+    if (!data || size < 12) return NO;
+    int lim = size < 512 ? size : 512;
+    for (int i = 0; i + 8 < lim; i++) {
+        if (!(data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x01 &&
+              data[i + 3] == 0xB0))
+            continue;
+        /* Bitstream after start code — no EPB stripping needed for these fields. */
+        const uint8_t *p = data + i + 4;
+        int left = size - (i + 4);
+        if (left < 8) return NO;
+        /* profile(8) level(8) progressive(1) hsize(14) vsize(14)
+         * chroma(2) sample_precision(3) aspect_ratio(4) … */
+        /* Bit layout: profile(8) level(8) progressive(1) hsize(14) vsize(14)
+         * chroma(2) sample_precision(3) aspect_ratio(4) … */
+        int width = (int)(((p[2] & 0x7F) << 7) | (p[3] >> 1));
+        int height = (int)(((p[3] & 0x01) << 13) | (p[4] << 5) | (p[5] >> 3));
+        /* aspect starts at bit 50 → p[6] bits 5..2 */
+        int aspect = (p[6] >> 2) & 0x0F;
+        if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
+            return NO;
+        if (outCode) *outCode = aspect;
+        if (outW) *outW = width;
+        if (outH) *outH = height;
+        return YES;
+    }
+    return NO;
+}
+
+- (void)noteStreamDarFromPacket:(const uint8_t *)data size:(int)size {
+    int code = 0, w = 0, h = 0;
+    if (!parse_avs_seq_header_dar(data, size, &code, &w, &h))
+        return;
+    CGFloat dar = dar_from_aspect_code(code, w, h);
+    if (dar < 0.1) return;
+    if (_streamDarCode == code && _streamDar >= 0.1) {
+        CGFloat delta = dar - _streamDar;
+        if (delta < 0) delta = -delta;
+        if (delta < 0.01) return;
+    }
+    _streamDar = dar;
+    _streamDarCode = code;
+    [self emitDevLog:[NSString stringWithFormat:
+                      @"码流显示比例 aspect_ratio=%d → DAR %.3f (%dx%d)",
+                      code, dar, w, h]];
+    [self emitUserLog:[NSString stringWithFormat:
+                       @"画面比例 %.2f:1（码流 aspect=%d）", dar, code]];
+}
+
 - (BOOL)presentVideoFrame:(AVFrame *)frame
                       sws:(struct SwsContext **)swsIO
                    rgbBuf:(uint8_t **)rgbBufIO
@@ -723,8 +963,10 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
         *rgbSizeIO = needRGB;
         *rgbBufIO = av_malloc((size_t)needRGB);
         [self emitDevLog:[NSString stringWithFormat:
-                          @"视频帧就绪 %dx%d pix_fmt=%d",
-                          frame->width, frame->height, (int)srcFmt]];
+                          @"视频帧就绪 %dx%d pix_fmt=%d SAR=%d/%d streamDAR=%.3f",
+                          frame->width, frame->height, (int)srcFmt,
+                          frame->sample_aspect_ratio.num, frame->sample_aspect_ratio.den,
+                          _streamDar]];
     }
     if (!*swsIO || !*rgbBufIO) return NO;
 
@@ -735,13 +977,24 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
     if (scaled <= 0) return NO;
 
     NSData *rgb = [NSData dataWithBytes:*rgbBufIO length:(NSUInteger)(*rgbSizeIO)];
-    /* Preserve original display aspect (pixel size × sample_aspect_ratio). */
-    AVRational sar = frame->sample_aspect_ratio;
-    if (sar.num <= 0 || sar.den <= 0)
-        sar = (AVRational){1, 1};
-    CGFloat dispW = (CGFloat)frame->width * (CGFloat)sar.num / (CGFloat)sar.den;
+
+    /*
+     * Display size: prefer bitstream DAR (AVS aspect_ratio — cavs does not
+     * export SAR). Else frame/stream sample_aspect_ratio. Else pixel ratio.
+     */
+    CGFloat dispW = (CGFloat)frame->width;
     CGFloat dispH = (CGFloat)frame->height;
+    AVRational sar = frame->sample_aspect_ratio;
+    if (_streamDar >= 0.1) {
+        dispH = (CGFloat)frame->height;
+        dispW = _streamDar * dispH;
+    } else if (sar.num > 0 && sar.den > 0 && !(sar.num == 1 && sar.den == 1)) {
+        dispW = (CGFloat)frame->width * (CGFloat)sar.num / (CGFloat)sar.den;
+        dispH = (CGFloat)frame->height;
+    }
     if (dispW < 1) dispW = (CGFloat)frame->width;
+    if (dispH < 1) dispH = (CGFloat)frame->height;
+
     [self.videoView displayRGBFrame:rgb
                               width:frame->width
                              height:frame->height
@@ -899,26 +1152,25 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
     return got > 0;
 }
 
-- (void)decodeAudioPacket:(AVPacket *)pkt
-                    actx:(AVCodecContext *)actx
+- (void)drainAudioFrames:(AVCodecContext *)actx
                   aframe:(AVFrame *)aframe
             decodeErrors:(int *)decodeErrors {
     if (!actx || !_swr) return;
-    int sret = avcodec_send_packet(actx, pkt);
-    if (sret < 0) {
-        if (sret != AVERROR(EAGAIN) && sret != AVERROR_EOF) {
-            (*decodeErrors)++;
-            if ((*decodeErrors % kDecoderFlushEveryNErrors) == 0)
-                avcodec_flush_buffers(actx);
-        }
-        return;
-    }
     while (1) {
         int rret = avcodec_receive_frame(actx, aframe);
         if (rret == AVERROR(EAGAIN) || rret == AVERROR_EOF)
             break;
         if (rret < 0) {
             (*decodeErrors)++;
+            _audioRecvFail++;
+            _audioLastErr = rret;
+            if ((_audioRecvFail % 20) == 1) {
+                char errbuf[64];
+                av_strerror(rret, errbuf, sizeof(errbuf));
+                [self emitDevLog:[NSString stringWithFormat:
+                                  @"[audio] recvFail #%llu: %s",
+                                  (unsigned long long)_audioRecvFail, errbuf]];
+            }
             break;
         }
         uint8_t *outBuf = NULL;
@@ -934,8 +1186,50 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
         if (converted > 0) {
             int bytes = converted * _audioChannels * 2;
             [self enqueuePCM:outBuf size:bytes];
+            *decodeErrors = 0;
         }
         av_freep(&outBuf);
+    }
+}
+
+- (void)decodeAudioPacket:(AVPacket *)pkt
+                    actx:(AVCodecContext *)actx
+                  aframe:(AVFrame *)aframe
+            decodeErrors:(int *)decodeErrors {
+    if (!actx || !_swr) return;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        int sret = avcodec_send_packet(actx, pkt);
+        if (sret == 0) {
+            [self drainAudioFrames:actx aframe:aframe decodeErrors:decodeErrors];
+            return;
+        }
+        if (sret == AVERROR(EAGAIN)) {
+            /* Drain decoder output then retry the same packet. */
+            [self drainAudioFrames:actx aframe:aframe decodeErrors:decodeErrors];
+            continue;
+        }
+        if (sret == AVERROR_EOF)
+            return;
+        (*decodeErrors)++;
+        _audioSendFail++;
+        _audioLastErr = sret;
+        if ((_audioSendFail % 20) == 1) {
+            char errbuf[64];
+            av_strerror(sret, errbuf, sizeof(errbuf));
+            [self emitDevLog:[NSString stringWithFormat:
+                              @"[audio] sendFail #%llu: %s size=%d",
+                              (unsigned long long)_audioSendFail, errbuf, pkt ? pkt->size : 0]];
+        }
+        if ((*decodeErrors % kDecoderFlushEveryNErrors) == 0)
+            avcodec_flush_buffers(actx);
+        return;
+    }
+    /* Still EAGAIN after drain retries — packet dropped to avoid stall. */
+    _audioSendFail++;
+    if ((_audioSendFail % 20) == 1) {
+        [self emitDevLog:[NSString stringWithFormat:
+                          @"[audio] send EAGAIN give-up size=%d",
+                          pkt ? pkt->size : 0]];
     }
 }
 
@@ -1686,6 +1980,8 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
     [candBytes removeAllObjects];
     int sawSeqHeader = 0; /* AVS 0xB0 seen on current stream */
     BOOL skipUntilRap = NO; /* after Invalid data: drop P/B until B0/B3 */
+    _streamDar = 0;
+    _streamDarCode = 0;
     MosaicDiag mosaic = {0};
     mosaic.lastPts = AV_NOPTS_VALUE;
     MosaicDiag mosaicMark = {0}; /* snapshot for 1Hz deltas */
@@ -1712,6 +2008,11 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
             [self emitUserLog:[NSString stringWithFormat:@"预览结束：%@", channelTag]];
             [self emitDevLog:[NSString stringWithFormat:@"预览时间到，结束 %@", channelTag]];
             break;
+        }
+        /* Don't block video forever if audio never fills the prebuffer. */
+        if (!_audioRunning && _audioQueue && _audioSetupAt > 0 &&
+            (now - _audioSetupAt) >= kAudioPrebufferTimeoutSec) {
+            [self startAudioQueueIfReady:YES];
         }
 
         /* USB/TS flowing but FFmpeg never emits a packet — typical after a failed
@@ -1867,6 +2168,34 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
                     (unsigned long long)dlt.frameErrFlags,
                     sendErr, recvErr]];
                 [self emitDevLog:[NSString stringWithFormat:@"[判定] %@", verdict]];
+                {
+                    int qDepth = 0;
+                    [_pcmLock lock];
+                    qDepth = (int)_pcmQueue.count + (_pcmCarry.length > 0 ? 1 : 0);
+                    [_pcmLock unlock];
+                    char aerr[48] = "-";
+                    if (_audioLastErr)
+                        av_strerror(_audioLastErr, aerr, sizeof(aerr));
+                    NSUInteger pcmBytes = [self pcmQueuedBytes];
+                    double pcmMs = (_audioSampleRate > 0 && _audioChannels > 0)
+                        ? (1000.0 * (double)pcmBytes /
+                           (double)(_audioSampleRate * _audioChannels * 2))
+                        : 0;
+                    if (!_audioRunning && _audioQueue &&
+                        (now - _audioSetupAt) >= kAudioPrebufferTimeoutSec) {
+                        [self startAudioQueueIfReady:YES];
+                    }
+                    [self emitDevLog:[NSString stringWithFormat:
+                        @"[audio] run=%d q=%d peak=%d pcm=%.0fms underrun=%llu drop=%llu "
+                        @"sendFail=%llu recvFail=%llu deferV=%llu aErr=%d last=%s",
+                        _audioRunning ? 1 : 0, qDepth, _audioPeakQueue, pcmMs,
+                        (unsigned long long)_audioUnderruns,
+                        (unsigned long long)_audioDropChunks,
+                        (unsigned long long)_audioSendFail,
+                        (unsigned long long)_audioRecvFail,
+                        (unsigned long long)_audioDeferVideo,
+                        audioDecodeErrors, aerr]];
+                }
                 lastStatusAt = now;
                 lastUSBBytes = opaque.bytesFromUSB;
                 lastDemuxBytes = opaque.bytesToDemux;
@@ -2127,6 +2456,7 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
                 const uint8_t *d = pkt->data;
                 int sz = pkt->size;
                 mosaic_scan_avs_start_codes(&mosaic, d, sz);
+                [self noteStreamDarFromPacket:d size:sz];
                 /* Scan for AVS sequence header 00 00 01 B0 [profile] */
                 for (int hi = 0; hi + 4 < sz && hi < 128; hi++) {
                     if (d[hi] == 0x00 && d[hi + 1] == 0x00 && d[hi + 2] == 0x01 &&
@@ -2184,6 +2514,12 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
                 skipUntilRap = NO;
                 avcodec_flush_buffers(vctx);
                 [self emitDevLog:@"Invalid data 后等到 RAP，恢复送解"];
+            }
+
+            if ([self shouldDeferVideoPacket:pkt]) {
+                _audioDeferVideo++;
+                av_packet_unref(pkt);
+                continue;
             }
 
             uint64_t failBefore = mosaic.sendFail;
@@ -2323,22 +2659,26 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
                             (unsigned long long)altB]];
                         videoPackets++;
                         packetsOnCurrentVideo++;
-                        BOOL ok = [self decodeVideoPacket:pkt vctx:vctx frame:frame sws:&sws
-                                                   rgbBuf:&rgbBuf rgbSize:&rgbSize
-                                             decodeErrors:&videoDecodeErrors
-                                                     diag:&mosaic];
-                        if (ok) {
-                            framesShown++;
-                            for (unsigned i = 0; i < fmt->nb_streams; i++) {
-                                if ((int)i == vindex || (int)i == aindex)
-                                    fmt->streams[i]->discard = AVDISCARD_DEFAULT;
-                                else
-                                    fmt->streams[i]->discard = AVDISCARD_ALL;
+                        if (![self shouldDeferVideoPacket:pkt]) {
+                            BOOL ok = [self decodeVideoPacket:pkt vctx:vctx frame:frame sws:&sws
+                                                       rgbBuf:&rgbBuf rgbSize:&rgbSize
+                                                 decodeErrors:&videoDecodeErrors
+                                                         diag:&mosaic];
+                            if (ok) {
+                                framesShown++;
+                                for (unsigned i = 0; i < fmt->nb_streams; i++) {
+                                    if ((int)i == vindex || (int)i == aindex)
+                                        fmt->streams[i]->discard = AVDISCARD_DEFAULT;
+                                    else
+                                        fmt->streams[i]->discard = AVDISCARD_ALL;
+                                }
+                                [self emitStatus:[NSString stringWithFormat:
+                                                  @"首帧已出（容错软解）pid=%d resync=%d",
+                                                  fmt->streams[vindex]->id & 0x1FFF,
+                                                  opaque.totalResyncs]];
                             }
-                            [self emitStatus:[NSString stringWithFormat:
-                                              @"首帧已出（容错软解）pid=%d resync=%d",
-                                              fmt->streams[vindex]->id & 0x1FFF,
-                                              opaque.totalResyncs]];
+                        } else {
+                            _audioDeferVideo++;
                         }
                     } else {
                         avcodec_free_context(&nv);
@@ -2348,6 +2688,8 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size) {
         } else if (aindex >= 0 && pkt->stream_index == aindex && actx) {
             audioPackets++;
             [self decodeAudioPacket:pkt actx:actx aframe:aframe decodeErrors:&audioDecodeErrors];
+            if (!_audioRunning)
+                [self startAudioQueueIfReady:NO];
             /* Radio: after audio starts, drop foreign video PIDs so demux stays light. */
             if (forbidVideo && audioPackets == 1) {
                 for (unsigned i = 0; i < fmt->nb_streams; i++) {
