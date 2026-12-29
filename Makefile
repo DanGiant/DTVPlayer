@@ -26,9 +26,12 @@ endif
 
 CC       := clang
 MIN_MACOS ?= 11.0
+# 1=允许 CORRUPT 视频包装入解码器（默认）；0=丢弃后再解。例：make DTV_ALLOW_CORRUPT_VIDEO=0
+DTV_ALLOW_CORRUPT_VIDEO ?= 1
 CFLAGS   := -fobjc-arc -Wall -Wextra -Wno-unused-parameter -O2 -g
 CFLAGS   += -mmacosx-version-min=$(MIN_MACOS)
 CFLAGS   += -ISources -I$(DCDTV_INC) $(FFMPEG_CFLAGS)
+CFLAGS   += -DDTV_ALLOW_CORRUPT_VIDEO=$(DTV_ALLOW_CORRUPT_VIDEO)
 LDFLAGS  := -mmacosx-version-min=$(MIN_MACOS)
 LDFLAGS  += -L$(DCDTV_LIBDIR) -ldcdtv330 $(FFMPEG_LIBS)
 LDFLAGS  += -framework Cocoa -framework IOKit -framework CoreFoundation -framework AudioToolbox

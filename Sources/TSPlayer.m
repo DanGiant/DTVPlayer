@@ -14,6 +14,17 @@
 #include <libswresample/swresample.h>
 #include <AudioToolbox/AudioToolbox.h>
 
+/*
+ * DTV_ALLOW_CORRUPT_VIDEO
+ *   1 — 允许带 AV_PKT_FLAG_CORRUPT 的视频包送入解码器，并输出损坏帧
+ *       （弱信号下更连贯，马赛克可能更多）
+ *   0 — demux 后丢弃 CORRUPT 包，解码器不输出 corrupt 帧
+ * 编译覆盖：make CFLAGS+='-DDTV_ALLOW_CORRUPT_VIDEO=0'
+ */
+#ifndef DTV_ALLOW_CORRUPT_VIDEO
+#define DTV_ALLOW_CORRUPT_VIDEO 1
+#endif
+
 /* Weak-signal / high-BER tuning knobs */
 static const int kAVIOTimeoutMs = 250;         /* live: short — long timeouts freeze demux for seconds */
 static const int kAVIOMaxRetries = 3;
@@ -106,9 +117,10 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size);
 @property (nonatomic, assign) BOOL abortRequested; /* sticky cancel for scan stop */
 @end
 
-static const double kAudioPrebufferSec = 0.20;  /* start AQ after ~200 ms PCM */
-static const double kAudioWatermarkSec = 0.10;  /* kept for diagnostics; deferV unused in MT */
-static const double kAudioPrebufferTimeoutSec = 1.5;
+static const double kAudioPrebufferSecRadio = 0.20; /* 广播：200 ms PCM 后再开播 */
+static const double kAudioPrebufferSecTV = 0.50;    /* 电视：500 ms PCM 后再开播 */
+static const double kAudioWatermarkSec = 0.10;      /* steady-state low-water (runtime) */
+static const double kAudioPrebufferTimeoutSlackSec = 1.5; /* force Start if still short */
 static const int kAudioQueueBufferCount = 6;
 static const NSUInteger kVideoPktQueueCap = 60;
 static const NSUInteger kAudioPktQueueCap = 80;
@@ -120,6 +132,8 @@ static const double kAVSyncLateSec = 0.08;   /* drop if video behind master */
     AudioQueueBufferRef _aqBuffers[8];
     int _aqBufferCount;
     BOOL _audioRunning;          /* AudioQueueStart issued */
+    double _audioPrebufferSec;   /* TV 0.5 / radio 0.2 */
+    double _audioPrebufferTimeoutSec;
     int _audioPrebufferBytes;    /* bytes to gather before start */
     int _audioWatermarkBytes;    /* steady-state low-water mark */
     CFAbsoluteTime _audioSetupAt;
@@ -605,7 +619,9 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
                       _audioRunning ? @"ok" : @"fail", ms, force ? 1 : 0, (int)st]];
 }
 
-- (void)setupAudioQueueRate:(int)rate channels:(int)channels {
+- (void)setupAudioQueueRate:(int)rate
+                   channels:(int)channels
+               prebufferSec:(double)prebufferSec {
     if (_audioQueue) {
         AudioQueueStop(_audioQueue, true);
         AudioQueueDispose(_audioQueue, true);
@@ -619,7 +635,10 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
     [_pcmLock unlock];
     _audioSampleRate = rate;
     _audioChannels = channels;
-    _audioPrebufferBytes = (int)(rate * channels * 2 * kAudioPrebufferSec);
+    if (prebufferSec < 0.05) prebufferSec = 0.05;
+    _audioPrebufferSec = prebufferSec;
+    _audioPrebufferTimeoutSec = prebufferSec + kAudioPrebufferTimeoutSlackSec;
+    _audioPrebufferBytes = (int)(rate * channels * 2 * prebufferSec);
     _audioWatermarkBytes = (int)(rate * channels * 2 * kAudioWatermarkSec);
     if (_audioPrebufferBytes < 8192) _audioPrebufferBytes = 8192;
     if (_audioWatermarkBytes < 4096) _audioWatermarkBytes = 4096;
@@ -662,7 +681,7 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
     [self emitDevLog:[NSString stringWithFormat:
                       @"AudioQueue ready %d Hz ch=%d buf=%u B ×%d (prebuffer %.0f ms, watermark %.0f ms)",
                       rate, channels, (unsigned)bufSize, _aqBufferCount,
-                      kAudioPrebufferSec * 1000.0, kAudioWatermarkSec * 1000.0]];
+                      _audioPrebufferSec * 1000.0, kAudioWatermarkSec * 1000.0]];
 }
 
 /** Fill one AQ buffer from carry + queued PCM chunks (may split oversized chunks). */
@@ -862,10 +881,23 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
 
 - (void)configureCodecForResilience:(AVCodecContext *)ctx {
     if (!ctx) return;
-    /* Show frames even if damaged; ignore many bitstream errors */
-    ctx->flags |= AV_CODEC_FLAG_OUTPUT_CORRUPT;
-    ctx->flags2 |= AV_CODEC_FLAG2_SHOW_ALL;
-    ctx->err_recognition = 0; /* do not explode on bitstream errors */
+    if (ctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+#if DTV_ALLOW_CORRUPT_VIDEO
+        /* Show frames even if damaged; ignore many bitstream errors */
+        ctx->flags |= AV_CODEC_FLAG_OUTPUT_CORRUPT;
+        ctx->flags2 |= AV_CODEC_FLAG2_SHOW_ALL;
+        ctx->err_recognition = 0;
+#else
+        ctx->flags &= ~AV_CODEC_FLAG_OUTPUT_CORRUPT;
+        ctx->flags2 &= ~AV_CODEC_FLAG2_SHOW_ALL;
+        ctx->err_recognition = AV_EF_CRCCHECK | AV_EF_BITSTREAM | AV_EF_BUFFER;
+#endif
+    } else {
+        /* Audio: always tolerate BER — separate from the video macro. */
+        ctx->flags |= AV_CODEC_FLAG_OUTPUT_CORRUPT;
+        ctx->flags2 |= AV_CODEC_FLAG2_SHOW_ALL;
+        ctx->err_recognition = 0;
+    }
 
     BOOL noThread = YES;
     if (ctx->codec) {
@@ -1047,6 +1079,9 @@ static BOOL parse_avs_seq_header_dar(const uint8_t *data, int size,
             displayHeight:(CGFloat)dispH
                    ptsSec:(double)ptsSec {
     if (!rgb || self.stopRequested) return;
+    /* TV: hold picture until audio prebuffer finishes and AQ starts. */
+    if (_audioQueue && !_audioRunning)
+        return;
     if (!isnan(ptsSec)) {
         if (!_avClock.hasAudioClock && !_avClock.hasSystemAnchor)
             [_avClock anchorSystemClockAtMediaSec:ptsSec];
@@ -2263,7 +2298,9 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
                                           actx->sample_fmt, actx->sample_rate, 0, NULL);
 #endif
                 if (_swr && swr_init(_swr) >= 0) {
-                    [self setupAudioQueueRate:outRate channels:outCh];
+                    double prebuf = forbidVideo ? kAudioPrebufferSecRadio
+                                               : kAudioPrebufferSecTV;
+                    [self setupAudioQueueRate:outRate channels:outCh prebufferSec:prebuf];
                 }
             } else {
                 avcodec_free_context(&actx);
@@ -2325,6 +2362,10 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
     [self emitDevLog:[NSString stringWithFormat:@"开始处理 %@%@ | 视频候选数=%lu",
                       channelTag, preview ? @" [预览]" : @"",
                       (unsigned long)videoCandidates.count]];
+    [self emitDevLog:[NSString stringWithFormat:
+                      @"DTV_ALLOW_CORRUPT_VIDEO=%d（%s将 CORRUPT 视频包装入解码器）",
+                      DTV_ALLOW_CORRUPT_VIDEO,
+                      DTV_ALLOW_CORRUPT_VIDEO ? "允许" : "禁止"]];
     [self emitDevLog:@"马赛克诊断：1Hz 分行 demux|decode|判定（CORRUPT包/坏帧/B0·B3·B6/PTS跳/resync）"];
 
     while (!self.stopRequested) {
@@ -2334,9 +2375,10 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
             [self emitDevLog:[NSString stringWithFormat:@"预览时间到，结束 %@", channelTag]];
             break;
         }
-        /* Don't block video forever if audio never fills the prebuffer. */
+        /* Don't block forever if audio never fills the prebuffer. */
         if (!_audioRunning && _audioQueue && _audioSetupAt > 0 &&
-            (now - _audioSetupAt) >= kAudioPrebufferTimeoutSec) {
+            _audioPrebufferTimeoutSec > 0 &&
+            (now - _audioSetupAt) >= _audioPrebufferTimeoutSec) {
             [self startAudioQueueIfReady:YES];
         }
 
@@ -2508,7 +2550,8 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
                            (double)(_audioSampleRate * _audioChannels * 2))
                         : 0;
                     if (!_audioRunning && _audioQueue &&
-                        (now - _audioSetupAt) >= kAudioPrebufferTimeoutSec) {
+                        _audioPrebufferTimeoutSec > 0 &&
+                        (now - _audioSetupAt) >= _audioPrebufferTimeoutSec) {
                         [self startAudioQueueIfReady:YES];
                     }
                     [self emitDevLog:[NSString stringWithFormat:
@@ -2856,9 +2899,16 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
 
             /* Demux → video decode thread (clone; original freed below). */
             if (_videoPktQ) {
-                AVPacket *clone = av_packet_clone(pkt);
-                if (clone)
-                    [_videoPktQ pushOwnedPacket:clone];
+#if !DTV_ALLOW_CORRUPT_VIDEO
+                if (pkt->flags & AV_PKT_FLAG_CORRUPT) {
+                    /* Drop before decode — counted above in mosaic.vPktCorrupt. */
+                } else
+#endif
+                {
+                    AVPacket *clone = av_packet_clone(pkt);
+                    if (clone)
+                        [_videoPktQ pushOwnedPacket:clone];
+                }
             }
 
             if (!didPinStreamsAfterFrame && _framesPresented > 0) {
