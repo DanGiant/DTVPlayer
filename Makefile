@@ -45,6 +45,7 @@ SRCS := \
 	Sources/ChannelScanner.m \
 	Sources/TSPATParser.m \
 	Sources/VideoView.m \
+	Sources/MediaQueues.m \
 	Sources/TSPlayer.m
 
 OBJS := $(SRCS:Sources/%.m=$(BUILD)/obj/%.o)

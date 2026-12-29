@@ -1,6 +1,8 @@
 #import "TSPlayer.h"
 #import "TSPATParser.h"
+#import "MediaQueues.h"
 #import <unistd.h>
+#import <math.h>
 
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -95,7 +97,9 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size);
 @property (nonatomic, strong) DeviceManager *deviceManager;
 @property (nonatomic, assign, readwrite, getter=isPlaying) BOOL playing;
 @property (nonatomic, strong, readwrite, nullable) Channel *currentChannel;
-@property (nonatomic, strong) dispatch_queue_t playQueue;
+@property (nonatomic, strong) dispatch_queue_t playQueue; /* read + demux */
+@property (nonatomic, strong) dispatch_queue_t videoDecodeQueue;
+@property (nonatomic, strong) dispatch_queue_t audioDecodeQueue;
 @property (nonatomic, assign) BOOL stopRequested;
 @property (nonatomic, assign) NSTimeInterval playbackDeadline; /* 0 = unlimited */
 @property (nonatomic, assign) BOOL skipTune; /* preview while already locked on freq */
@@ -103,9 +107,13 @@ static BOOL avs_es_has_rap(const uint8_t *data, int size);
 @end
 
 static const double kAudioPrebufferSec = 0.20;  /* start AQ after ~200 ms PCM */
-static const double kAudioWatermarkSec = 0.10;  /* defer non-RAP video below ~100 ms */
+static const double kAudioWatermarkSec = 0.10;  /* kept for diagnostics; deferV unused in MT */
 static const double kAudioPrebufferTimeoutSec = 1.5;
 static const int kAudioQueueBufferCount = 6;
+static const NSUInteger kVideoPktQueueCap = 60;
+static const NSUInteger kAudioPktQueueCap = 80;
+static const double kAVSyncEarlySec = 0.04;  /* wait if video ahead of master */
+static const double kAVSyncLateSec = 0.08;   /* drop if video behind master */
 
 @implementation TSPlayer {
     AudioQueueRef _audioQueue;
@@ -136,16 +144,30 @@ static const int kAudioQueueBufferCount = 6;
     BOOL _audioSkipUntilSync;  /* after Invalid data: wait for frame sync */
     int _audioLastErr;
     int _audioPeakQueue;
+    /* Multi-thread pipeline (read/demux on playQueue). */
+    PacketQueue *_videoPktQ;
+    PacketQueue *_audioPktQ;
+    PlaybackClock *_avClock;
+    AVRational _videoTimeBase;
+    AVRational _audioTimeBase;
+    BOOL _videoPipeActive;
+    BOOL _audioPipeActive;
+    int _framesPresented; /* updated on video decode thread */
 }
 
 - (instancetype)initWithDeviceManager:(DeviceManager *)deviceManager {
     self = [super init];
     if (self) {
         _deviceManager = deviceManager;
-        _playQueue = dispatch_queue_create("com.dcdtv.player", DISPATCH_QUEUE_SERIAL);
+        _playQueue = dispatch_queue_create("com.dcdtv.read", DISPATCH_QUEUE_SERIAL);
+        _videoDecodeQueue = dispatch_queue_create("com.dcdtv.video", DISPATCH_QUEUE_SERIAL);
+        _audioDecodeQueue = dispatch_queue_create("com.dcdtv.audio", DISPATCH_QUEUE_SERIAL);
         _pcmQueue = [NSMutableArray array];
         _pcmLock = [[NSLock alloc] init];
         _pcmCarry = [NSMutableData data];
+        _avClock = [[PlaybackClock alloc] init];
+        _videoTimeBase = (AVRational){1, 90000};
+        _audioTimeBase = (AVRational){1, 90000};
 #if LIBAVFORMAT_VERSION_MAJOR < 58
         av_register_all();
 #endif
@@ -825,11 +847,13 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
     self.abortRequested = YES;
     self.stopRequested = YES;
     _stopFlag = 1;
+    [self closePacketQueues]; /* wake decode threads blocked on pop */
 }
 
 - (void)stop {
     [self requestStop];
     dispatch_sync(self.playQueue, ^{});
+    /* Decode threads are joined at end of runPlaybackForChannel on playQueue. */
     self.abortRequested = NO;
     [self.videoView clearFrame];
 }
@@ -1000,12 +1024,56 @@ static BOOL parse_avs_seq_header_dar(const uint8_t *data, int size,
     if (dispW < 1) dispW = (CGFloat)frame->width;
     if (dispH < 1) dispH = (CGFloat)frame->height;
 
-    [self.videoView displayRGBFrame:rgb
-                              width:frame->width
-                             height:frame->height
-                       displayWidth:dispW
-                      displayHeight:dispH];
+    double ptsSec = NAN;
+    int64_t ts = frame->best_effort_timestamp;
+    if (ts == AV_NOPTS_VALUE) ts = frame->pts;
+    if (ts != AV_NOPTS_VALUE)
+        ptsSec = ts * av_q2d(_videoTimeBase);
+
+    [self syncAndDisplayRGB:rgb
+                      width:frame->width
+                     height:frame->height
+               displayWidth:dispW
+              displayHeight:dispH
+                     ptsSec:ptsSec];
     return YES;
+}
+
+/** Hold/drop video vs master clock (audio PTS, else host-anchored media time). */
+- (void)syncAndDisplayRGB:(NSData *)rgb
+                    width:(int)width
+                   height:(int)height
+             displayWidth:(CGFloat)dispW
+            displayHeight:(CGFloat)dispH
+                   ptsSec:(double)ptsSec {
+    if (!rgb || self.stopRequested) return;
+    if (!isnan(ptsSec)) {
+        if (!_avClock.hasAudioClock && !_avClock.hasSystemAnchor)
+            [_avClock anchorSystemClockAtMediaSec:ptsSec];
+        for (int spin = 0; spin < 50; spin++) {
+            if (self.stopRequested) return;
+            double master = [_avClock masterClockSec];
+            if (isnan(master)) break;
+            double delta = ptsSec - master;
+            if (delta > kAVSyncEarlySec) {
+                double sleepSec = delta > 0.02 ? 0.02 : delta;
+                usleep((useconds_t)(sleepSec * 1e6));
+                continue;
+            }
+            if (delta < -kAVSyncLateSec)
+                return; /* late — drop */
+            break;
+        }
+    }
+    VideoView *vv = self.videoView;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [vv displayRGBFrame:rgb
+                      width:width
+                     height:height
+               displayWidth:dispW
+              displayHeight:dispH];
+    });
+    _framesPresented++;
 }
 
 /** Per-second / cumulative counters to separate demux damage from decode damage. */
@@ -1243,6 +1311,22 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
             int bytes = converted * _audioChannels * 2;
             [self enqueuePCM:outBuf size:bytes];
             *decodeErrors = 0;
+            /* Drive master clock from decoded audio. */
+            double sec = NAN;
+            int64_t ts = aframe->best_effort_timestamp;
+            if (ts == AV_NOPTS_VALUE) ts = aframe->pts;
+            if (ts != AV_NOPTS_VALUE)
+                sec = ts * av_q2d(_audioTimeBase);
+            if (!isnan(sec) && aframe->sample_rate > 0)
+                sec += (double)aframe->nb_samples / (double)aframe->sample_rate;
+            else if (isnan(sec) && _audioSampleRate > 0 && _avClock.hasAudioClock) {
+                /* No PTS — nudge by frame duration from last clock. */
+                double cur = [_avClock masterClockSec];
+                if (!isnan(cur))
+                    sec = cur + (double)converted / (double)_audioSampleRate;
+            }
+            if (!isnan(sec))
+                [_avClock updateAudioClockSec:sec];
         }
         av_freep(&outBuf);
     }
@@ -1327,6 +1411,138 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
                           sendPkt->size]];
     }
     if (trimmed) av_packet_free(&trimmed);
+}
+
+#pragma mark - Decode threads
+
+- (void)closePacketQueues {
+    [_videoPktQ close];
+    [_audioPktQ close];
+}
+
+- (void)joinDecodeThreads {
+    if (_videoPipeActive) {
+        dispatch_sync(self.videoDecodeQueue, ^{});
+        _videoPipeActive = NO;
+    }
+    if (_audioPipeActive) {
+        dispatch_sync(self.audioDecodeQueue, ^{});
+        _audioPipeActive = NO;
+    }
+}
+
+/**
+ * Audio decode thread: pop compressed packets → MP2/AAC decode → PCM / AudioQueue.
+ * Uses actx/_swr exclusively after start (demux must not touch them until join).
+ */
+- (void)runAudioDecodeLoopWithContext:(AVCodecContext *)actx {
+    if (!actx) return;
+    AVFrame *aframe = av_frame_alloc();
+    int decodeErrors = 0;
+    [self emitDevLog:@"音频解码线程启动"];
+    while (!self.stopRequested && !_audioPktQ.isClosed) {
+        PacketBox *box = [_audioPktQ popTimeoutMs:50];
+        if (!box) continue;
+        AVPacket *pkt = [box takePacket];
+        if (!pkt) continue;
+        [self decodeAudioPacket:pkt actx:actx aframe:aframe decodeErrors:&decodeErrors];
+        if (!_audioRunning)
+            [self startAudioQueueIfReady:NO];
+        av_packet_free(&pkt);
+    }
+    av_frame_free(&aframe);
+    [self emitDevLog:@"音频解码线程退出"];
+}
+
+/**
+ * Video decode thread: pop packets → cavs decode → A/V sync → main-thread display.
+ */
+- (void)runVideoDecodeLoopWithContext:(AVCodecContext *)vctx diag:(MosaicDiag *)diag {
+    if (!vctx) return;
+    AVFrame *frame = av_frame_alloc();
+    struct SwsContext *sws = NULL;
+    uint8_t *rgbBuf = NULL;
+    int rgbSize = 0;
+    int decodeErrors = 0;
+    BOOL skipUntilRap = NO;
+    int framesLocal = 0;
+    [self emitDevLog:@"视频解码线程启动"];
+    while (!self.stopRequested && !_videoPktQ.isClosed) {
+        PacketBox *box = [_videoPktQ popTimeoutMs:50];
+        if (!box) continue;
+        AVPacket *pkt = [box takePacket];
+        if (!pkt) continue;
+
+        if (pkt->data && pkt->size > 0)
+            [self noteStreamDarFromPacket:pkt->data size:pkt->size];
+
+        if (skipUntilRap && framesLocal > 0) {
+            BOOL isRap = (pkt->flags & AV_PKT_FLAG_KEY) ||
+                         avs_es_has_rap(pkt->data, pkt->size);
+            if (!isRap) {
+                av_packet_free(&pkt);
+                continue;
+            }
+            skipUntilRap = NO;
+            avcodec_flush_buffers(vctx);
+            [self emitDevLog:@"Invalid data 后等到 RAP，恢复送解"];
+        }
+
+        uint64_t failBefore = diag ? diag->sendFail : 0;
+        BOOL ok = [self decodeVideoPacket:pkt vctx:vctx frame:frame sws:&sws
+                                   rgbBuf:&rgbBuf rgbSize:&rgbSize
+                             decodeErrors:&decodeErrors
+                                     diag:diag];
+        if (!ok && framesLocal > 0 && diag && diag->sendFail > failBefore &&
+            diag->lastSendErr == AVERROR_INVALIDDATA) {
+            skipUntilRap = YES;
+            avcodec_flush_buffers(vctx);
+        }
+        if (ok) {
+            skipUntilRap = NO;
+            framesLocal++;
+            if (framesLocal == 1) {
+                [self emitStatus:[NSString stringWithFormat:
+                                  @"首帧已出（容错软解）"]];
+                [self emitDevLog:[NSString stringWithFormat:
+                    @"首帧诊断: sendFail=%llu recvFail=%llu corrupt帧=%llu",
+                    diag ? (unsigned long long)diag->sendFail : 0ULL,
+                    diag ? (unsigned long long)diag->recvFail : 0ULL,
+                    diag ? (unsigned long long)diag->frameCorrupt : 0ULL]];
+            }
+        }
+        av_packet_free(&pkt);
+    }
+    if (sws) sws_freeContext(sws);
+    if (rgbBuf) av_free(rgbBuf);
+    av_frame_free(&frame);
+    [self emitDevLog:@"视频解码线程退出"];
+}
+
+- (void)startAudioPipeWithContext:(AVCodecContext *)actx
+                         timeBase:(AVRational)tb {
+    if (!actx || _audioPipeActive) return;
+    _audioTimeBase = tb;
+    _audioPktQ = [[PacketQueue alloc] initWithCapacity:kAudioPktQueueCap name:@"audio"];
+    _audioPipeActive = YES;
+    AVCodecContext *ctx = actx;
+    dispatch_async(self.audioDecodeQueue, ^{
+        [self runAudioDecodeLoopWithContext:ctx];
+    });
+}
+
+- (void)startVideoPipeWithContext:(AVCodecContext *)vctx
+                         timeBase:(AVRational)tb
+                             diag:(MosaicDiag *)diag {
+    if (!vctx || _videoPipeActive) return;
+    _videoTimeBase = tb;
+    _videoPktQ = [[PacketQueue alloc] initWithCapacity:kVideoPktQueueCap name:@"video"];
+    _videoPipeActive = YES;
+    AVCodecContext *ctx = vctx;
+    MosaicDiag *diagPtr = diag;
+    dispatch_async(self.videoDecodeQueue, ^{
+        [self runVideoDecodeLoopWithContext:ctx diag:diagPtr];
+    });
 }
 
 #pragma mark - Playback
@@ -1957,9 +2173,6 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
 
     AVCodecContext *vctx = NULL;
     AVCodecContext *actx = NULL;
-    struct SwsContext *sws = NULL;
-    uint8_t *rgbBuf = NULL;
-    int rgbSize = 0;
 
     if (preview && vindex < 0 && aindex < 0) {
         [self emitUserLog:[NSString stringWithFormat:@"预览跳过 %@（未发现音视频流）", channelTag]];
@@ -2060,14 +2273,11 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
     }
 
     AVPacket *pkt = av_packet_alloc();
-    AVFrame *frame = av_frame_alloc();
-    AVFrame *aframe = av_frame_alloc();
 
     int consecutiveReadErrors = 0;
-    int videoDecodeErrors = 0;
+    int videoDecodeErrors = 0; /* demux-side unused; decode stats live in mosaic */
     int audioDecodeErrors = 0;
     int unlockStreak = 0;
-    int framesShown = 0;
     uint64_t demuxPackets = 0;
     uint64_t videoPackets = 0;
     uint64_t audioPackets = 0;
@@ -2075,14 +2285,18 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
     [candPkts removeAllObjects];
     [candBytes removeAllObjects];
     int sawSeqHeader = 0; /* AVS 0xB0 seen on current stream */
-    BOOL skipUntilRap = NO; /* after Invalid data: drop P/B until B0/B3 */
     _streamDar = 0;
     _streamDarCode = 0;
+    _framesPresented = 0;
+    _videoPipeActive = NO;
+    _audioPipeActive = NO;
+    [_avClock reset];
     MosaicDiag mosaic = {0};
     mosaic.lastPts = AV_NOPTS_VALUE;
     MosaicDiag mosaicMark = {0}; /* snapshot for 1Hz deltas */
     CFAbsoluteTime lastSDTCheck = 0;
     BOOL sdtNamesPublished = NO;
+    BOOL didPinStreamsAfterFrame = NO;
     mosaicMark.lastPts = AV_NOPTS_VALUE;
     int lastResyncMark = 0;
     CFAbsoluteTime lastStatusAt = CFAbsoluteTimeGetCurrent();
@@ -2093,6 +2307,21 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
     int lastFramesShown = 0;
     uint64_t usbSeen = 0;
     CFAbsoluteTime lastUsbProgressAt = CFAbsoluteTimeGetCurrent();
+
+    /* Hand codecs to dedicated decode threads (AVFormat stays on this read thread). */
+    if (actx && _swr) {
+        AVRational tb = (aindex >= 0) ? fmt->streams[aindex]->time_base : (AVRational){1, 90000};
+        [self startAudioPipeWithContext:actx timeBase:tb];
+        [self emitDevLog:@"管线：读线程 + 音频解码线程"];
+    }
+    if (vctx && !forbidVideo) {
+        AVRational tb = (vindex >= 0) ? fmt->streams[vindex]->time_base : (AVRational){1, 90000};
+        [self startVideoPipeWithContext:vctx timeBase:tb diag:&mosaic];
+        [self emitDevLog:@"管线：+ 视频解码线程"];
+    } else if (forbidVideo) {
+        [self emitDevLog:@"管线：广播模式（无视频解码线程）"];
+    }
+
     [self emitDevLog:[NSString stringWithFormat:@"开始处理 %@%@ | 视频候选数=%lu",
                       channelTag, preview ? @" [预览]" : @"",
                       (unsigned long)videoCandidates.count]];
@@ -2113,7 +2342,7 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
 
         /* USB/TS flowing but FFmpeg never emits a packet — typical after a failed
          * probe (programs=0) when mpegts_resync spins on non-seekable AVIO. */
-        if (demuxPackets == 0 && framesShown == 0 &&
+        if (demuxPackets == 0 && _framesPresented == 0 &&
             opaque.bytesToDemux > 400 * 1024 &&
             (now - playStart) >= 2.5) {
             [self emitDevLog:[NSString stringWithFormat:
@@ -2191,6 +2420,7 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
             if (dt >= 1.0) {
                 uint64_t dUSB = opaque.bytesFromUSB - lastUSBBytes;
                 uint64_t dDemux = opaque.bytesToDemux - lastDemuxBytes;
+                int framesShown = _framesPresented;
                 int dFrames = framesShown - lastFramesShown;
                 double usbKBps = dt > 0 ? (dUSB / 1024.0) / dt : 0;
                 double demuxKBps = dt > 0 ? (dDemux / 1024.0) / dt : 0;
@@ -2283,23 +2513,25 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
                     }
                     [self emitDevLog:[NSString stringWithFormat:
                         @"[audio] run=%d q=%d peak=%d pcm=%.0fms underrun=%llu drop=%llu "
-                        @"sendFail=%llu recvFail=%llu deferV=%llu "
-                        @"syncSkip=%llu syncOK=%llu waitSync=%d aErr=%d last=%s",
+                        @"sendFail=%llu recvFail=%llu "
+                        @"syncSkip=%llu syncOK=%llu waitSync=%d "
+                        @"aPktQ=%lu vPktQ=%lu aErr=%d last=%s",
                         _audioRunning ? 1 : 0, qDepth, _audioPeakQueue, pcmMs,
                         (unsigned long long)_audioUnderruns,
                         (unsigned long long)_audioDropChunks,
                         (unsigned long long)_audioSendFail,
                         (unsigned long long)_audioRecvFail,
-                        (unsigned long long)_audioDeferVideo,
                         (unsigned long long)_audioSyncSkips,
                         (unsigned long long)_audioSyncRecover,
                         _audioSkipUntilSync ? 1 : 0,
+                        (unsigned long)_audioPktQ.count,
+                        (unsigned long)_videoPktQ.count,
                         audioDecodeErrors, aerr]];
                 }
                 lastStatusAt = now;
                 lastUSBBytes = opaque.bytesFromUSB;
                 lastDemuxBytes = opaque.bytesToDemux;
-                lastFramesShown = framesShown;
+                lastFramesShown = _framesPresented;
                 lastResyncMark = opaque.totalResyncs;
                 mosaicMark = mosaic;
 
@@ -2404,7 +2636,7 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
         }
 
         /* Track traffic on every video-like PID (for hot-switch) — not for radio. */
-        if (!forbidVideo && framesShown == 0 && pkt->stream_index >= 0 &&
+        if (!forbidVideo && _framesPresented == 0 && pkt->stream_index >= 0 &&
             (unsigned)pkt->stream_index < fmt->nb_streams &&
             (ts_video_score(fmt->streams[pkt->stream_index]->codecpar) > 0 ||
              (resolvedVideoPid > 0 &&
@@ -2418,7 +2650,7 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
          * Skip when PMT/scan already pinned a PID — bitrate pick caused SID 308
          * to decode SID 302's pid=513 (B6 only, never B0) on macOS 12.
          * Also skip for radio: fattest PID on the mux is someone else's TV. */
-        if (!forbidVideo && !vctx && !pinVideoPid && framesShown == 0 &&
+        if (!forbidVideo && !vctx && !pinVideoPid && _framesPresented == 0 &&
             (now - playStart) >= 1.2 && candBytes.count > 0) {
             int bestSi = -1;
             uint64_t bestB = 0;
@@ -2503,6 +2735,10 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
                                           vcodec->name, pktPid,
                                           pidWanted ? @" [PMT]" : @"",
                                           probed != AV_CODEC_ID_NONE ? @" [ES探测]" : @""]];
+                        if (!_videoPipeActive) {
+                            AVRational tb = fmt->streams[vindex]->time_base;
+                            [self startVideoPipeWithContext:vctx timeBase:tb diag:&mosaic];
+                        }
                     }
                 }
             }
@@ -2525,7 +2761,8 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
         }
         /* Before first frame: also accept packets from other video candidates */
         BOOL isAltVideo = NO;
-        if (!forbidVideo && !pinVideoPid && !isCurrentVideo && framesShown == 0 && vctx &&
+        if (!forbidVideo && !pinVideoPid && !isCurrentVideo && _framesPresented == 0 &&
+            !_videoPipeActive && vctx &&
             pkt->stream_index >= 0 && (unsigned)pkt->stream_index < fmt->nb_streams &&
             ts_video_score(fmt->streams[pkt->stream_index]->codecpar) > 0) {
             isAltVideo = YES;
@@ -2594,7 +2831,7 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
                 }
                 if (packetsOnCurrentVideo <= 3 ||
                     (packetsOnCurrentVideo <= 60 && (packetsOnCurrentVideo % 20) == 0) ||
-                    (framesShown > 0 && (packetsOnCurrentVideo % 120) == 0)) {
+                    (_framesPresented > 0 && (packetsOnCurrentVideo % 120) == 0)) {
                     [self emitDevLog:[NSString stringWithFormat:
                         @"V pkt#%llu pid=%d size=%d key=%d corrupt=%d pts=%lld "
                         @"head=%02x%02x%02x%02x %02x%02x%02x%02x B0=%llu B3=%llu B6=%llu",
@@ -2610,80 +2847,37 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
                 }
             }
 
-            /* After Invalid data: skip P/B until RAP so cavs does not keep failing. */
-            if (skipUntilRap && framesShown > 0) {
-                BOOL isRap = (pkt->flags & AV_PKT_FLAG_KEY) ||
-                             avs_es_has_rap(pkt->data, pkt->size);
-                if (!isRap)
-                    continue;
-                skipUntilRap = NO;
-                avcodec_flush_buffers(vctx);
-                [self emitDevLog:@"Invalid data 后等到 RAP，恢复送解"];
+            /* Ensure video pipe is running once we have a decoder. */
+            if (!_videoPipeActive) {
+                AVRational tb = (vindex >= 0) ? fmt->streams[vindex]->time_base
+                                              : (AVRational){1, 90000};
+                [self startVideoPipeWithContext:vctx timeBase:tb diag:&mosaic];
             }
 
-            if ([self shouldDeferVideoPacket:pkt]) {
-                _audioDeferVideo++;
-                av_packet_unref(pkt);
-                continue;
+            /* Demux → video decode thread (clone; original freed below). */
+            if (_videoPktQ) {
+                AVPacket *clone = av_packet_clone(pkt);
+                if (clone)
+                    [_videoPktQ pushOwnedPacket:clone];
             }
 
-            uint64_t failBefore = mosaic.sendFail;
-            BOOL ok = [self decodeVideoPacket:pkt vctx:vctx frame:frame sws:&sws
-                                       rgbBuf:&rgbBuf rgbSize:&rgbSize
-                                 decodeErrors:&videoDecodeErrors
-                                         diag:&mosaic];
-            if (!ok && framesShown > 0 && mosaic.sendFail > failBefore &&
-                mosaic.lastSendErr == AVERROR_INVALIDDATA) {
-                skipUntilRap = YES;
-                avcodec_flush_buffers(vctx);
-            }
-            if (ok) {
-                skipUntilRap = NO;
-                framesShown++;
-                if (framesShown == 1) {
-                    for (unsigned i = 0; i < fmt->nb_streams; i++) {
-                        if ((int)i == vindex || (int)i == aindex)
-                            fmt->streams[i]->discard = AVDISCARD_DEFAULT;
-                        else
-                            fmt->streams[i]->discard = AVDISCARD_ALL;
-                    }
-                    [self emitStatus:[NSString stringWithFormat:
-                                      @"首帧已出（容错软解）pid=%d resync=%d",
-                                      fmt->streams[vindex]->id & 0x1FFF,
-                                      opaque.totalResyncs]];
-                    [self emitDevLog:[NSString stringWithFormat:
-                        @"首帧诊断: V包=%llu corrupt包=%llu B0=%llu B3=%llu B6=%llu "
-                        @"sendFail=%llu recvFail=%llu corrupt帧=%llu resync=%d",
-                        (unsigned long long)mosaic.vPktIn,
-                        (unsigned long long)mosaic.vPktCorrupt,
-                        (unsigned long long)mosaic.avsB0,
-                        (unsigned long long)mosaic.avsB3,
-                        (unsigned long long)mosaic.avsB6,
-                        (unsigned long long)mosaic.sendFail,
-                        (unsigned long long)mosaic.recvFail,
-                        (unsigned long long)mosaic.frameCorrupt,
-                        opaque.totalResyncs]];
-                } else if ((framesShown % 60) == 0) {
-                    /* Occasional note when decoder marks frames damaged */
-                    if (mosaic.frameCorrupt > 0 || mosaic.frameErrFlags > 0) {
-                        [self emitDevLog:[NSString stringWithFormat:
-                            @"出帧#%d 累计 corrupt帧=%llu errFlags帧=%llu "
-                            @"(若 demux CORRUPT/resync 低而此项高 → 偏 decode)",
-                            framesShown,
-                            (unsigned long long)mosaic.frameCorrupt,
-                            (unsigned long long)mosaic.frameErrFlags]];
-                    }
+            if (!didPinStreamsAfterFrame && _framesPresented > 0) {
+                didPinStreamsAfterFrame = YES;
+                for (unsigned i = 0; i < fmt->nb_streams; i++) {
+                    if ((int)i == vindex || (int)i == aindex)
+                        fmt->streams[i]->discard = AVDISCARD_DEFAULT;
+                    else
+                        fmt->streams[i]->discard = AVDISCARD_ALL;
                 }
-            } else if (framesShown == 0 && packetsOnCurrentVideo > 0 &&
+                [self emitDevLog:[NSString stringWithFormat:
+                                  @"首帧后钉流 V=#%d A=#%d resync=%d",
+                                  vindex, aindex, opaque.totalResyncs]];
+            } else if (_framesPresented == 0 && packetsOnCurrentVideo > 0 &&
                        (packetsOnCurrentVideo % 80) == 0) {
-                avcodec_flush_buffers(vctx);
-
-                /* Prefer the candidate with the most demuxed bytes (real video is fat).
-                 * Never leave a PMT-pinned PID — that was the macOS 12 no-picture bug. */
-                int bestIdx = -1;
-                uint64_t bestBytes = 0;
-                int next = -1;
-                if (!pinVideoPid) {
+                /* Hot-switch only before video pipe owns vctx. */
+                if (!_videoPipeActive && !pinVideoPid) {
+                    int bestIdx = -1;
+                    uint64_t bestBytes = 0;
                     for (NSNumber *k in candBytes) {
                         uint64_t b = candBytes[k].unsignedLongLongValue;
                         int si = k.intValue;
@@ -2691,50 +2885,45 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
                         if (b > bestBytes) { bestBytes = b; bestIdx = si; }
                     }
                     uint64_t curBytes = candBytes[@(vindex)].unsignedLongLongValue;
-                    if (bestIdx >= 0 && bestBytes > curBytes * 3 + 50000)
-                        next = bestIdx;
-                }
-
-                if (next >= 0 && next != vindex && (unsigned)next < fmt->nb_streams) {
-                    uint64_t curBytes = candBytes[@(vindex)].unsignedLongLongValue;
-                    enum AVCodecID cid = fmt->streams[next]->codecpar->codec_id;
-                    const AVCodec *vcodec = find_video_decoder_probed(cid, resolvedVideoStreamType,
-                                                                      pkt->data, pkt->size);
-                    if (vcodec) {
-                        AVCodecContext *nv = avcodec_alloc_context3(vcodec);
-                        if (cid != AV_CODEC_ID_NONE)
-                            avcodec_parameters_to_context(nv, fmt->streams[next]->codecpar);
-                        else {
-                            nv->codec_id = vcodec->id;
-                            nv->codec_type = AVMEDIA_TYPE_VIDEO;
-                        }
-                        [self configureCodecForResilience:nv];
-                        if (avcodec_open2(nv, vcodec, NULL) == 0) {
-                            avcodec_free_context(&vctx);
-                            vctx = nv;
-                            vindex = next;
-                            packetsOnCurrentVideo = 0;
-                            sawSeqHeader = 0;
-                            if (sws) { sws_freeContext(sws); sws = NULL; }
-                            [self emitStatus:[NSString stringWithFormat:
-                                @"切换视频 pid=%d codec=%s（%llu B vs %llu B）",
-                                fmt->streams[next]->id & 0x1FFF, vcodec->name,
-                                (unsigned long long)bestBytes,
-                                (unsigned long long)curBytes]];
-                        } else {
-                            avcodec_free_context(&nv);
+                    if (bestIdx >= 0 && bestBytes > curBytes * 3 + 50000 &&
+                        (unsigned)bestIdx < fmt->nb_streams) {
+                        enum AVCodecID cid = fmt->streams[bestIdx]->codecpar->codec_id;
+                        const AVCodec *vcodec = find_video_decoder_probed(cid, resolvedVideoStreamType,
+                                                                          pkt->data, pkt->size);
+                        if (vcodec) {
+                            AVCodecContext *nv = avcodec_alloc_context3(vcodec);
+                            if (cid != AV_CODEC_ID_NONE)
+                                avcodec_parameters_to_context(nv, fmt->streams[bestIdx]->codecpar);
+                            else {
+                                nv->codec_id = vcodec->id;
+                                nv->codec_type = AVMEDIA_TYPE_VIDEO;
+                            }
+                            [self configureCodecForResilience:nv];
+                            if (avcodec_open2(nv, vcodec, NULL) == 0) {
+                                avcodec_free_context(&vctx);
+                                vctx = nv;
+                                vindex = bestIdx;
+                                packetsOnCurrentVideo = 0;
+                                sawSeqHeader = 0;
+                                [self emitStatus:[NSString stringWithFormat:
+                                    @"切换视频 pid=%d codec=%s（%llu B vs %llu B）",
+                                    fmt->streams[bestIdx]->id & 0x1FFF, vcodec->name,
+                                    (unsigned long long)bestBytes,
+                                    (unsigned long long)curBytes]];
+                            } else {
+                                avcodec_free_context(&nv);
+                            }
                         }
                     }
-                } else if ((packetsOnCurrentVideo % 80) == 0) {
-                    [self emitStatus:[NSString stringWithFormat:
-                                      @"已收 %llu 个视频包仍未出帧%@，等待关键帧…",
-                                      (unsigned long long)videoPackets,
-                                      sawSeqHeader ? @"" : @"（未见 AVS 序列头 B0）"]];
                 }
+                [self emitStatus:[NSString stringWithFormat:
+                                  @"已收 %llu 个视频包仍未出帧%@，等待关键帧…",
+                                  (unsigned long long)videoPackets,
+                                  sawSeqHeader ? @"" : @"（未见 AVS 序列头 B0）"]];
             }
-        } else if (isAltVideo && framesShown == 0 &&
+        } else if (isAltVideo && _framesPresented == 0 && !_videoPipeActive &&
                    packetsOnCurrentVideo >= 20) {
-            /* Jump to a PID that is actually carrying data */
+            /* Jump to a PID that is actually carrying data (before pipe starts). */
             int alt = pkt->stream_index;
             uint64_t altB = candBytes[@(alt)].unsignedLongLongValue;
             uint64_t curB = candBytes[@(vindex)].unsignedLongLongValue;
@@ -2757,34 +2946,17 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
                         vindex = alt;
                         packetsOnCurrentVideo = 0;
                         sawSeqHeader = 0;
-                        if (sws) { sws_freeContext(sws); sws = NULL; }
                         [self emitStatus:[NSString stringWithFormat:
                             @"跟包切换视频 pid=%d codec=%s（%llu B）",
                             fmt->streams[alt]->id & 0x1FFF, vcodec->name,
                             (unsigned long long)altB]];
+                        AVRational tb = fmt->streams[vindex]->time_base;
+                        [self startVideoPipeWithContext:vctx timeBase:tb diag:&mosaic];
+                        AVPacket *clone = av_packet_clone(pkt);
+                        if (clone && _videoPktQ)
+                            [_videoPktQ pushOwnedPacket:clone];
                         videoPackets++;
                         packetsOnCurrentVideo++;
-                        if (![self shouldDeferVideoPacket:pkt]) {
-                            BOOL ok = [self decodeVideoPacket:pkt vctx:vctx frame:frame sws:&sws
-                                                       rgbBuf:&rgbBuf rgbSize:&rgbSize
-                                                 decodeErrors:&videoDecodeErrors
-                                                         diag:&mosaic];
-                            if (ok) {
-                                framesShown++;
-                                for (unsigned i = 0; i < fmt->nb_streams; i++) {
-                                    if ((int)i == vindex || (int)i == aindex)
-                                        fmt->streams[i]->discard = AVDISCARD_DEFAULT;
-                                    else
-                                        fmt->streams[i]->discard = AVDISCARD_ALL;
-                                }
-                                [self emitStatus:[NSString stringWithFormat:
-                                                  @"首帧已出（容错软解）pid=%d resync=%d",
-                                                  fmt->streams[vindex]->id & 0x1FFF,
-                                                  opaque.totalResyncs]];
-                            }
-                        } else {
-                            _audioDeferVideo++;
-                        }
                     } else {
                         avcodec_free_context(&nv);
                     }
@@ -2792,9 +2964,15 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
             }
         } else if (aindex >= 0 && pkt->stream_index == aindex && actx) {
             audioPackets++;
-            [self decodeAudioPacket:pkt actx:actx aframe:aframe decodeErrors:&audioDecodeErrors];
-            if (!_audioRunning)
-                [self startAudioQueueIfReady:NO];
+            if (!_audioPipeActive && _swr) {
+                AVRational tb = fmt->streams[aindex]->time_base;
+                [self startAudioPipeWithContext:actx timeBase:tb];
+            }
+            if (_audioPktQ) {
+                AVPacket *clone = av_packet_clone(pkt);
+                if (clone)
+                    [_audioPktQ pushOwnedPacket:clone];
+            }
             /* Radio: after audio starts, drop foreign video PIDs so demux stays light. */
             if (forbidVideo && audioPackets == 1) {
                 for (unsigned i = 0; i < fmt->nb_streams; i++) {
@@ -2812,13 +2990,20 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
         av_packet_unref(pkt);
     }
 
+    /* Stop decode threads before freeing codecs / format. */
+    [self closePacketQueues];
+    [self joinDecodeThreads];
+
     [self emitDevLog:[NSString stringWithFormat:
-                      @"停止处理 %@ | 总帧=%d demux包=%llu USB=%llu KB TS对齐=%llu KB resync=%d",
-                      channelTag, framesShown,
+                      @"停止处理 %@ | 总帧=%d demux包=%llu USB=%llu KB TS对齐=%llu KB resync=%d "
+                      @"vQdrop=%llu aQdrop=%llu",
+                      channelTag, _framesPresented,
                       (unsigned long long)demuxPackets,
                       (unsigned long long)(opaque.bytesFromUSB / 1024),
                       (unsigned long long)(opaque.bytesToDemux / 1024),
-                      opaque.totalResyncs]];
+                      opaque.totalResyncs,
+                      (unsigned long long)_videoPktQ.dropped,
+                      (unsigned long long)_audioPktQ.dropped]];
     [self emitDevLog:[NSString stringWithFormat:
         @"停止诊断 [demux] V包=%llu key=%llu corrupt=%llu B0=%llu B3=%llu B6=%llu PTSjump=%llu | "
         @"[decode] sendOk=%llu sendFail=%llu recvFail=%llu 出帧=%llu corrupt帧=%llu errFlags帧=%llu",
@@ -2836,16 +3021,16 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
         (unsigned long long)mosaic.frameCorrupt,
         (unsigned long long)mosaic.frameErrFlags]];
 
-    av_frame_free(&frame);
-    av_frame_free(&aframe);
     av_packet_free(&pkt);
-    if (sws) sws_freeContext(sws);
-    if (rgbBuf) av_free(rgbBuf);
 
 cleanup_codecs:
+    [self closePacketQueues];
+    [self joinDecodeThreads];
     if (vctx) avcodec_free_context(&vctx);
     if (actx) avcodec_free_context(&actx);
     [self teardownAudio];
+    _videoPktQ = nil;
+    _audioPktQ = nil;
 
 cleanup:
     avformat_close_input(&fmt);
