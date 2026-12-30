@@ -139,6 +139,8 @@ static const double kAVSyncLateSec = 0.08;   /* drop if video behind master */
     AudioQueueBufferRef _aqBuffers[8];
     int _aqBufferCount;
     BOOL _audioRunning;          /* AudioQueueStart issued */
+    BOOL _audioOutputFailed;     /* AQ cannot start (e.g. InvalidDevice) — video-only */
+    int _audioStartFailCount;
     double _audioPrebufferSec;   /* TV 0.5 / radio 0.2 */
     double _audioPrebufferTimeoutSec;
     int _audioPrebufferBytes;    /* bytes to gather before start */
@@ -602,12 +604,24 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
     return n;
 }
 
+/** YES when we must not block picture on audio (device dead / timed out). */
+- (BOOL)audioGateReleased {
+    if (_audioOutputFailed) return YES;
+    if (_audioRunning) return YES;
+    if (_audioSetupAt > 0 && _audioPrebufferTimeoutSec > 0 &&
+        (CFAbsoluteTimeGetCurrent() - _audioSetupAt) >= _audioPrebufferTimeoutSec)
+        return YES;
+    return NO;
+}
+
 /** Skip cavs work while prebuffering / below watermark (keep RAP so video can recover). */
 - (BOOL)shouldDeferVideoPacket:(AVPacket *)pkt {
     if (!_audioQueue || !_swr) return NO;
+    if (_audioOutputFailed) return NO;
     NSUInteger have = [self pcmQueuedBytes];
     if (!_audioRunning) {
-        /* Hold all video until AQ starts (or timeout forces start). */
+        /* Hold until AQ starts — but never forever if device/start fails. */
+        if ([self audioGateReleased]) return NO;
         return YES;
     }
     if (_audioWatermarkBytes <= 0 || have >= (NSUInteger)_audioWatermarkBytes)
@@ -618,13 +632,30 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
     return YES;
 }
 
+- (void)markAudioOutputFailed:(OSStatus)st {
+    if (_audioOutputFailed) return;
+    _audioOutputFailed = YES;
+    NSString *why = (st == kAudioQueueErr_InvalidDevice)
+        ? @"系统音频输出设备无效/不可用"
+        : [NSString stringWithFormat:@"AudioQueue 无法启动 (st=%d)", (int)st];
+    [self emitUserLog:[NSString stringWithFormat:@"%@，改为无声播放画面", why]];
+    [self emitDevLog:[NSString stringWithFormat:
+                      @"audio output failed st=%d — release video gate (video-only)",
+                      (int)st]];
+}
+
 - (void)startAudioQueueIfReady:(BOOL)force {
-    if (_audioRunning || !_audioQueue || _aqBufferCount <= 0) return;
+    if (_audioRunning || _audioOutputFailed || !_audioQueue || _aqBufferCount <= 0)
+        return;
     NSUInteger have = [self pcmQueuedBytes];
     if (!force && have < (NSUInteger)_audioPrebufferBytes)
         return;
     if (have == 0 && !force)
         return;
+
+    /* Reset queue state before priming — leftover enqueues after a failed Start
+     * leave buffers "in queue" and cause BufferInQueue / InvalidDevice loops. */
+    AudioQueueReset(_audioQueue);
 
     for (int i = 0; i < _aqBufferCount; i++) {
         AudioQueueBufferRef b = _aqBuffers[i];
@@ -649,9 +680,23 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
     double ms = (_audioSampleRate > 0 && _audioChannels > 0)
         ? (1000.0 * (double)have / (double)(_audioSampleRate * _audioChannels * 2))
         : 0;
+    if (_audioRunning) {
+        _audioStartFailCount = 0;
+        [self emitDevLog:[NSString stringWithFormat:
+                          @"AudioQueue Start ok (PCM≈%.0f ms, force=%d)",
+                          ms, force ? 1 : 0]];
+        return;
+    }
+    _audioStartFailCount++;
     [self emitDevLog:[NSString stringWithFormat:
-                      @"AudioQueue Start %@ (PCM≈%.0f ms, force=%d, st=%d)",
-                      _audioRunning ? @"ok" : @"fail", ms, force ? 1 : 0, (int)st]];
+                      @"AudioQueue Start fail (PCM≈%.0f ms, force=%d, st=%d, n=%d)",
+                      ms, force ? 1 : 0, (int)st, _audioStartFailCount]];
+    /* InvalidDevice: no usable default output on this Mac — unblock video. */
+    if (st == kAudioQueueErr_InvalidDevice ||
+        st == kAudioQueueErr_CannotStart ||
+        _audioStartFailCount >= 3) {
+        [self markAudioOutputFailed:st];
+    }
 }
 
 - (void)setupAudioQueueRate:(int)rate
@@ -664,6 +709,8 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
     }
     _aqBufferCount = 0;
     _audioRunning = NO;
+    _audioOutputFailed = NO;
+    _audioStartFailCount = 0;
     [_pcmLock lock];
     [_pcmQueue removeAllObjects];
     [_pcmCarry setLength:0];
@@ -820,6 +867,8 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
     }
     _aqBufferCount = 0;
     _audioRunning = NO;
+    _audioOutputFailed = NO;
+    _audioStartFailCount = 0;
     if (_swr) {
         swr_free(&_swr);
         _swr = NULL;
@@ -1374,6 +1423,20 @@ static CGFloat dar_from_aspect_code(int code, int width, int height) {
     }
 }
 
+/** Human label for AVS/MPEG aspect_ratio code (no raw code / float). */
+static NSString *dar_label_from_aspect_code(int code, int width, int height) {
+    switch (code) {
+        case 1: /* square samples → DAR = storage aspect */
+            if (width > 0 && height > 0)
+                return [NSString stringWithFormat:@"%d:%d", width, height];
+            return @"正方形像素";
+        case 2: return @"4:3";
+        case 3: return @"16:9";
+        case 4: return @"2.21:1";
+        default: return @"未知";
+    }
+}
+
 /** Parse AVS sequence header (00 00 01 B0) for aspect_ratio + size. Returns YES if found. */
 static BOOL parse_avs_seq_header_dar(const uint8_t *data, int size,
                                      int *outCode, int *outW, int *outH) {
@@ -1418,11 +1481,10 @@ static BOOL parse_avs_seq_header_dar(const uint8_t *data, int size,
     }
     _streamDar = dar;
     _streamDarCode = code;
+    NSString *label = dar_label_from_aspect_code(code, w, h);
     [self emitDevLog:[NSString stringWithFormat:
-                      @"码流显示比例 aspect_ratio=%d → DAR %.3f (%dx%d)",
-                      code, dar, w, h]];
-    [self emitUserLog:[NSString stringWithFormat:
-                       @"画面比例 %.2f:1（码流 aspect=%d）", dar, code]];
+                      @"码流显示比例 %@（%dx%d）", label, w, h]];
+    [self emitUserLog:[NSString stringWithFormat:@"画面比例 %@", label]];
 }
 
 - (BOOL)presentVideoFrame:(AVFrame *)frame
@@ -1514,8 +1576,8 @@ static BOOL parse_avs_seq_header_dar(const uint8_t *data, int size,
             displayHeight:(CGFloat)dispH
                    ptsSec:(double)ptsSec {
     if (!rgb || self.stopRequested) return;
-    /* TV: hold picture until audio prebuffer finishes and AQ starts. */
-    if (_audioQueue && !_audioRunning)
+    /* Hold picture briefly for audio prebuffer — never if AQ device is dead. */
+    if (_audioQueue && !_audioRunning && ![self audioGateReleased])
         return;
     if (!isnan(ptsSec)) {
         if (!_avClock.hasAudioClock && !_avClock.hasSystemAnchor)
