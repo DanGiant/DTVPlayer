@@ -129,10 +129,12 @@ static const double kAudioPrebufferSecTV = 0.50;    /* 电视：500 ms PCM 后�
 static const double kAudioWatermarkSec = 0.10;      /* steady-state low-water (runtime) */
 static const double kAudioPrebufferTimeoutSlackSec = 1.5; /* force Start if still short */
 static const int kAudioQueueBufferCount = 6;
-static const NSUInteger kVideoPktQueueCap = 60;
+static const NSUInteger kVideoPktQueueCap = 90;
 static const NSUInteger kAudioPktQueueCap = 80;
-static const double kAVSyncEarlySec = 0.04;  /* wait if video ahead of master */
-static const double kAVSyncLateSec = 0.08;   /* drop if video behind master */
+/* Live DTMB jitter is often >80ms — prefer showing mild-late frames over gaps. */
+static const double kAVSyncEarlySec = 0.06;   /* wait if video ahead of master */
+static const double kAVSyncLateSec = 0.22;    /* drop only if far behind */
+static const double kAVSyncMaxWaitSec = 0.02; /* cap decode-thread sleep per frame */
 
 @implementation TSPlayer {
     AudioQueueRef _audioQueue;
@@ -176,6 +178,7 @@ static const double kAVSyncLateSec = 0.08;   /* drop if video behind master */
     BOOL _videoPipeActive;
     BOOL _audioPipeActive;
     int _framesPresented; /* updated on video decode thread */
+    uint64_t _displayGen; /* coalesce main-thread presents (drop superseded) */
     /* Active program PIDs (for single-program TS recording). */
     uint16_t _playServiceId;
     uint16_t _playVideoPid;
@@ -1591,28 +1594,38 @@ static BOOL parse_avs_seq_header_dar(const uint8_t *data, int size,
     if (!isnan(ptsSec)) {
         if (!_avClock.hasAudioClock && !_avClock.hasSystemAnchor)
             [_avClock anchorSystemClockAtMediaSec:ptsSec];
-        for (int spin = 0; spin < 50; spin++) {
+        /* At most ~20ms wait — longer sleeps starved the cavs queue and caused drops. */
+        CFAbsoluteTime waitDeadline = CFAbsoluteTimeGetCurrent() + kAVSyncMaxWaitSec;
+        for (;;) {
             if (self.stopRequested) return;
             double master = [_avClock masterClockSec];
             if (isnan(master)) break;
             double delta = ptsSec - master;
-            if (delta > kAVSyncEarlySec) {
-                double sleepSec = delta > 0.02 ? 0.02 : delta;
-                usleep((useconds_t)(sleepSec * 1e6));
-                continue;
-            }
             if (delta < -kAVSyncLateSec)
-                return; /* late — drop */
-            break;
+                return; /* far behind — drop to catch up */
+            if (delta <= kAVSyncEarlySec)
+                break; /* in window — show */
+            if (CFAbsoluteTimeGetCurrent() >= waitDeadline)
+                break; /* still early but don't block decode */
+            double sleepSec = delta;
+            if (sleepSec > 0.008) sleepSec = 0.008;
+            if (sleepSec < 0.001) sleepSec = 0.001;
+            usleep((useconds_t)(sleepSec * 1e6));
         }
     }
     VideoView *vv = self.videoView;
+    uint64_t gen = ++_displayGen;
+    CGFloat dw = dispW, dh = dispH;
+    int w = width, h = height;
+    NSData *rgbCopy = rgb;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [vv displayRGBFrame:rgb
-                      width:width
-                     height:height
-               displayWidth:dispW
-              displayHeight:dispH];
+        /* Skip if a newer frame was already queued — keeps UI fluid under load. */
+        if (gen != self->_displayGen) return;
+        [vv displayRGBFrame:rgbCopy
+                      width:w
+                     height:h
+               displayWidth:dw
+              displayHeight:dh];
     });
     _framesPresented++;
 }
@@ -1852,18 +1865,17 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
             int bytes = converted * _audioChannels * 2;
             [self enqueuePCM:outBuf size:bytes];
             *decodeErrors = 0;
-            /* Drive master clock from decoded audio. */
+            /* Master clock ≈ audio playhead after this frame reaches AQ. */
             double sec = NAN;
             int64_t ts = aframe->best_effort_timestamp;
             if (ts == AV_NOPTS_VALUE) ts = aframe->pts;
-            if (ts != AV_NOPTS_VALUE)
+            if (ts != AV_NOPTS_VALUE) {
                 sec = ts * av_q2d(_audioTimeBase);
-            if (!isnan(sec) && aframe->sample_rate > 0)
-                sec += (double)aframe->nb_samples / (double)aframe->sample_rate;
-            else if (isnan(sec) && _audioSampleRate > 0 && _avClock.hasAudioClock) {
-                /* No PTS — nudge by frame duration from last clock. */
+                if (aframe->sample_rate > 0)
+                    sec += (double)aframe->nb_samples / (double)aframe->sample_rate;
+            } else if (_audioSampleRate > 0 && _avClock.hasAudioClock) {
                 double cur = [_avClock masterClockSec];
-                if (!isnan(cur))
+                if (!isnan(cur) && converted > 0)
                     sec = cur + (double)converted / (double)_audioSampleRate;
             }
             if (!isnan(sec))
@@ -2006,6 +2018,7 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
     int rgbSize = 0;
     int decodeErrors = 0;
     BOOL skipUntilRap = NO;
+    int invalidStreak = 0;
     int framesLocal = 0;
     [self emitDevLog:@"视频解码线程启动"];
     while (!self.stopRequested && !_videoPktQ.isClosed) {
@@ -2025,6 +2038,7 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
                 continue;
             }
             skipUntilRap = NO;
+            invalidStreak = 0;
             avcodec_flush_buffers(vctx);
             [self emitDevLog:@"Invalid data 后等到 RAP，恢复送解"];
         }
@@ -2034,10 +2048,20 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
                                    rgbBuf:&rgbBuf rgbSize:&rgbSize
                              decodeErrors:&decodeErrors
                                      diag:diag];
+        /*
+         * Soft Invalid-data recovery: one bad packet is common on DTMB; flushing
+         * immediately tears down cavs reference frames and widens freezes.
+         * Wait for a short streak, then skip to next RAP (single flush there).
+         */
         if (!ok && framesLocal > 0 && diag && diag->sendFail > failBefore &&
             diag->lastSendErr == AVERROR_INVALIDDATA) {
-            skipUntilRap = YES;
-            avcodec_flush_buffers(vctx);
+            invalidStreak++;
+            if (invalidStreak >= 3 && !skipUntilRap) {
+                skipUntilRap = YES;
+                [self emitDevLog:@"连续 Invalid data，等待下一关键帧再恢复"];
+            }
+        } else if (ok) {
+            invalidStreak = 0;
         }
         if (ok) {
             skipUntilRap = NO;
@@ -2857,6 +2881,7 @@ static int audio_es_sync_offset(enum AVCodecID codecId, const uint8_t *data, int
     _streamDar = 0;
     _streamDarCode = 0;
     _framesPresented = 0;
+    _displayGen = 0;
     _videoPipeActive = NO;
     _audioPipeActive = NO;
     [_avClock reset];

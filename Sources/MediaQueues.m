@@ -152,6 +152,7 @@
     NSLock *_lock;
     BOOL _hasAudio;
     double _audioSec;
+    CFAbsoluteTime _audioHost; /* host time when _audioSec was sampled */
     BOOL _hasAnchor;
     double _anchorMediaSec;
     CFAbsoluteTime _anchorHost;
@@ -169,6 +170,7 @@
     [_lock lock];
     _hasAudio = NO;
     _audioSec = NAN;
+    _audioHost = 0;
     _hasAnchor = NO;
     _anchorMediaSec = NAN;
     _anchorHost = 0;
@@ -179,6 +181,7 @@
     [_lock lock];
     _hasAudio = YES;
     _audioSec = sec;
+    _audioHost = CFAbsoluteTimeGetCurrent();
     [_lock unlock];
 }
 - (void)anchorSystemClockAtMediaSec:(double)sec {
@@ -206,10 +209,13 @@
 - (double)masterClockSec {
     [_lock lock];
     double out = NAN;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (_hasAudio && !isnan(_audioSec)) {
-        out = _audioSec;
+        /* Interpolate between audio PTS updates — frozen clock caused
+         * video to look early then suddenly late → mass frame drops. */
+        out = _audioSec + (now - _audioHost);
     } else if (_hasAnchor && !isnan(_anchorMediaSec)) {
-        out = _anchorMediaSec + (CFAbsoluteTimeGetCurrent() - _anchorHost);
+        out = _anchorMediaSec + (now - _anchorHost);
     }
     [_lock unlock];
     return out;
