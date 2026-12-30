@@ -211,18 +211,19 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     listScroll.documentView = self.outlineView;
 
     self.videoView = [[VideoView alloc] initWithFrame:NSZeroRect];
-    self.videoView.translatesAutoresizingMaskIntoConstraints = NO;
     self.videoView.wantsLayer = YES;
     self.videoView.layer.cornerRadius = 2;
     self.videoView.delegate = self;
     self.videoView.hidden = YES;
+    /* autoresizing (not AL) — hide/show after radio must not leave a stale frame. */
+    self.videoView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
     self.radioPane = [[NSView alloc] initWithFrame:NSZeroRect];
-    self.radioPane.translatesAutoresizingMaskIntoConstraints = NO;
     self.radioPane.wantsLayer = YES;
     self.radioPane.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
     self.radioPane.layer.cornerRadius = 2;
     self.radioPane.hidden = YES;
+    self.radioPane.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
     NSImage *radioImg = [NSImage imageNamed:@"radio-placeholder"];
     if (!radioImg) {
@@ -274,18 +275,11 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     self.mediaHost.wantsLayer = YES;
     self.mediaHost.layer.backgroundColor = NSColor.controlBackgroundColor.CGColor;
     self.mediaHost.layer.cornerRadius = 2;
+    /* Frame-based fill of mediaHost — NSSplitView resizes the host by frame. */
+    self.videoView.frame = self.mediaHost.bounds;
+    self.radioPane.frame = self.mediaHost.bounds;
     [self.mediaHost addSubview:self.videoView];
     [self.mediaHost addSubview:self.radioPane];
-    [NSLayoutConstraint activateConstraints:@[
-        [self.videoView.topAnchor constraintEqualToAnchor:self.mediaHost.topAnchor],
-        [self.videoView.leadingAnchor constraintEqualToAnchor:self.mediaHost.leadingAnchor],
-        [self.videoView.trailingAnchor constraintEqualToAnchor:self.mediaHost.trailingAnchor],
-        [self.videoView.bottomAnchor constraintEqualToAnchor:self.mediaHost.bottomAnchor],
-        [self.radioPane.topAnchor constraintEqualToAnchor:self.mediaHost.topAnchor],
-        [self.radioPane.leadingAnchor constraintEqualToAnchor:self.mediaHost.leadingAnchor],
-        [self.radioPane.trailingAnchor constraintEqualToAnchor:self.mediaHost.trailingAnchor],
-        [self.radioPane.bottomAnchor constraintEqualToAnchor:self.mediaHost.bottomAnchor],
-    ]];
 
     /* Horizontal: list | media host (drag divider to resize; video redraws on resize) */
     self.mediaSplit = [[NSSplitView alloc] initWithFrame:NSZeroRect];
@@ -424,6 +418,7 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
 
     dispatch_async(dispatch_get_main_queue(), ^{
         [self applyPreferredSplitPositions];
+        [self syncMediaOverlaysToHost];
         [self.videoView setNeedsDisplay:YES];
     });
 }
@@ -449,6 +444,7 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     }
 
     self.applyingSplitLayout = NO;
+    [self syncMediaOverlaysToHost];
 }
 
 - (void)captureSplitPreferencesFromViews {
@@ -507,9 +503,13 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
 
 - (void)splitViewDidResizeSubviews:(NSNotification *)notification {
     (void)notification;
-    if (!self.applyingSplitLayout && !self.layoutFrozenForFullscreen)
+    /* Window edge-drag: intermediate frames would corrupt saved list/log sizes.
+     * Divider drags do not set window.inLiveResize, so prefs still update. */
+    NSWindow *w = self.view.window;
+    if (!self.applyingSplitLayout && !self.layoutFrozenForFullscreen &&
+        !(w && w.inLiveResize))
         [self persistLayoutPreferences];
-    [self refreshVideoLayoutIfPlaying:NO];
+    [self refreshVideoLetterbox];
 }
 
 #pragma mark - Window geometry → video layout
@@ -533,6 +533,14 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
            selector:@selector(onMainWindowBackingChanged:)
                name:NSWindowDidChangeBackingPropertiesNotification
              object:w];
+    [nc addObserver:self
+           selector:@selector(onMainWindowFullscreenChanged:)
+               name:NSWindowDidEnterFullScreenNotification
+             object:w];
+    [nc addObserver:self
+           selector:@selector(onMainWindowFullscreenChanged:)
+               name:NSWindowDidExitFullScreenNotification
+             object:w];
 }
 
 - (void)uninstallWindowGeometryObservers {
@@ -543,37 +551,77 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     [nc removeObserver:self name:NSWindowDidResizeNotification object:w];
     [nc removeObserver:self name:NSWindowDidMoveNotification object:w];
     [nc removeObserver:self name:NSWindowDidChangeBackingPropertiesNotification object:w];
+    [nc removeObserver:self name:NSWindowDidEnterFullScreenNotification object:w];
+    [nc removeObserver:self name:NSWindowDidExitFullScreenNotification object:w];
     self.geometryObservedWindow = nil;
 }
 
-/** Keep list/log fixed and re-letterbox video while the main window is resized. */
+/**
+ * Never force split positions here — that fights NSSplitView live resize and
+ * prevents the video pane from absorbing window size changes. Letterbox only;
+ * shouldAdjustSizeOfSubview keeps list/log fixed.
+ */
 - (void)onMainWindowDidResize:(NSNotification *)note {
     (void)note;
     if (self.layoutFrozenForFullscreen)
         return;
-    [self applyPreferredSplitPositions];
-    [self refreshVideoLayoutIfPlaying:YES];
+    [self refreshVideoLetterbox];
+    /* Title-bar zoom is not a live-resize session; coalesce a prefs snap. */
+    NSWindow *w = self.geometryObservedWindow;
+    if (w && !w.inLiveResize)
+        [self schedulePreferredSplitSnap];
 }
 
-/** Dragging the window (esp. across screens) — refresh video placement. */
 - (void)onMainWindowDidMove:(NSNotification *)note {
     (void)note;
     if (self.layoutFrozenForFullscreen)
         return;
-    [self refreshVideoLayoutIfPlaying:YES];
+    [self refreshVideoLetterbox];
 }
 
 - (void)onMainWindowBackingChanged:(NSNotification *)note {
     (void)note;
-    [self refreshVideoLayoutIfPlaying:YES];
+    [self refreshVideoLetterbox];
 }
 
-- (void)refreshVideoLayoutIfPlaying:(BOOL)immediate {
-    if (self.videoView.hidden)
+- (void)onMainWindowFullscreenChanged:(NSNotification *)note {
+    (void)note;
+    if (self.layoutFrozenForFullscreen)
         return;
-    [self.mediaHost layoutSubtreeIfNeeded];
+    [self schedulePreferredSplitSnap];
+    [self refreshVideoLetterbox];
+}
+
+/** Coalesce zoom/fullscreen snaps so we don't fight an in-progress edge drag. */
+- (void)schedulePreferredSplitSnap {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(performPreferredSplitSnap)
+                                               object:nil];
+    [self performSelector:@selector(performPreferredSplitSnap)
+               withObject:nil
+               afterDelay:0.05];
+}
+
+- (void)performPreferredSplitSnap {
+    if (self.layoutFrozenForFullscreen)
+        return;
+    if (self.view.window.inLiveResize) {
+        [self schedulePreferredSplitSnap];
+        return;
+    }
+    [self applyPreferredSplitPositions];
+    [self refreshVideoLetterbox];
+}
+
+- (void)refreshVideoLetterbox {
+    if (self.videoView.hidden && !self.videoView.isFullscreen &&
+        ![self.videoView isInFullScreenMode])
+        return;
+    /* Keep overlay frames matched while the split/window is resizing. */
+    if (!self.videoView.isFullscreen && ![self.videoView isInFullScreenMode])
+        [self syncMediaOverlaysToHost];
     [self.videoView setNeedsDisplay:YES];
-    if (immediate)
+    if (self.view.window.inLiveResize || self.videoView.inLiveResize)
         [self.videoView displayIfNeeded];
 }
 
@@ -1069,9 +1117,9 @@ objectValueForTableColumn:(NSTableColumn *)tableColumn
     [self installWindowGeometryObservers];
 }
 
-- (void)viewWillDisappear {
+- (void)dealloc {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [self uninstallWindowGeometryObservers];
-    [super viewWillDisappear];
 }
 
 #pragma mark - Delegates
@@ -1179,19 +1227,35 @@ objectValueForTableColumn:(NSTableColumn *)tableColumn
     [self alert:error.localizedDescription];
 }
 
+- (void)syncMediaOverlaysToHost {
+    NSRect bounds = self.mediaHost.bounds;
+    self.videoView.frame = bounds;
+    self.radioPane.frame = bounds;
+}
+
 - (void)updateMediaPane {
     Channel *ch = self.player.currentChannel;
     BOOL playing = self.player.isPlaying;
     BOOL isRadio = ch.isRadio;
     BOOL showVideo = playing && ch && !isRadio;
     BOOL showRadio = playing && ch && isRadio;
-    self.videoView.hidden = !showVideo;
+
+    [self syncMediaOverlaysToHost];
+
     self.radioPane.hidden = !showRadio;
-    if (showRadio) {
+    self.videoView.hidden = !showVideo;
+    if (showRadio)
         self.radioLabel.stringValue = ch.name.length > 0 ? ch.name : @"广播节目";
-    }
-    if (showVideo)
+
+    if (showVideo) {
+        /* Ensure video is above the (now hidden) radio pane and fills the host. */
+        [self.mediaHost addSubview:self.videoView positioned:NSWindowAbove relativeTo:nil];
+        [self syncMediaOverlaysToHost];
         [self.videoView setNeedsDisplay:YES];
+    } else if (showRadio) {
+        [self.mediaHost addSubview:self.radioPane positioned:NSWindowAbove relativeTo:nil];
+        [self syncMediaOverlaysToHost];
+    }
 }
 
 - (void)player:(TSPlayer *)player didChangePlaying:(BOOL)playing {

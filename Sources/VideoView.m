@@ -53,6 +53,8 @@ typedef NS_ENUM(NSInteger, VideoAspectMode) {
 - (void)onFrameChanged:(NSNotification *)note {
     (void)note;
     [self setNeedsDisplay:YES];
+    if (self.inLiveResize)
+        [self displayIfNeeded];
 }
 
 - (void)setFrameSize:(NSSize)newSize {
@@ -133,7 +135,10 @@ typedef NS_ENUM(NSInteger, VideoAspectMode) {
     dispatch_async(dispatch_get_main_queue(), ^{
         self.currentImage = image;
         self.streamAspect = dar;
-        [self setNeedsDisplay:YES];
+        /* Keep the frame while hidden (radio); draw only when visible so we
+         * never letterbox into a stale/zero frame during window live-resize. */
+        if (!self.hidden)
+            [self setNeedsDisplay:YES];
     });
 }
 
@@ -298,6 +303,26 @@ typedef NS_ENUM(NSInteger, VideoAspectMode) {
     if ([self enterFullScreenMode:screen withOptions:opts]) {
         self.fullscreen = YES;
         [self setNeedsDisplay:YES];
+        [self displayIfNeeded];
+        /* Bounds settle after the fullscreen transition — re-letterbox. */
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf setNeedsDisplay:YES];
+            [weakSelf displayIfNeeded];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf setNeedsDisplay:YES];
+            [weakSelf displayIfNeeded];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf setNeedsDisplay:YES];
+            [weakSelf displayIfNeeded];
+        });
+    } else if ([self.delegate respondsToSelector:@selector(videoViewDidExitFullscreen:)]) {
+        /* enter failed — clear the frozen-layout flag taken in willEnter. */
+        [self.delegate videoViewDidExitFullscreen:self];
     }
 }
 

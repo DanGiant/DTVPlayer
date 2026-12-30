@@ -20,6 +20,8 @@
     self.window.title = @"DTVPlayer — DCDTV330";
     self.window.contentViewController = self.mainVC;
     self.window.minSize = NSMakeSize(720, 480);
+    /* Green button → native fullscreen; title-bar double-click still zooms. */
+    self.window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
     /* Restore last frame; center only on first launch. */
     if (![self.window setFrameUsingName:@"DTVPlayer.MainWindow"])
         [self.window center];
