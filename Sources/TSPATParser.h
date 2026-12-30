@@ -20,6 +20,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// YES if buffer looks like real MPEG-TS (sync density), not demod noise / wrong standard (e.g. DVB-T into DTMB stick).
 + (BOOL)isLikelyMPEGTS:(NSData *)data;
 
+/// Fast quality score for scan capture: 0=noise/empty, 1=weak/partial TS, 2=good phase-aligned TS.
++ (int)mpegTSQuality:(NSData *)data;
+
 /// Diagnostic summary for developer logs (never nil).
 + (NSString *)diagnoseTSData:(NSData *)data;
 

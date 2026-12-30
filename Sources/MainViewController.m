@@ -23,6 +23,7 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
 @property (nonatomic, strong) NSTextField *deviceLabel;
 @property (nonatomic, strong) NSButton *findButton;
 @property (nonatomic, strong) NSButton *scanButton;
+@property (nonatomic, strong) NSButton *scanFreqButton;
 @property (nonatomic, strong) NSButton *stopScanButton;
 @property (nonatomic, strong) NSButton *saveButton;
 @property (nonatomic, strong) NSButton *playButton;
@@ -52,6 +53,8 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
 @property (nonatomic, assign) NSInteger flatChannelIndex; /* index in flattened channel list */
 @property (nonatomic, assign) NSUInteger logLineCount;
 @property (nonatomic, assign) DTVLogMode logMode;
+/** Single-freq scan: results shown but not written until user hits 保存频道. */
+@property (nonatomic, assign) BOOL pendingUnsavedScanMerge;
 
 /** Fixed pane sizes — window resize must not change these; only divider drag does. */
 @property (nonatomic, assign) CGFloat preferredListWidth;
@@ -119,6 +122,8 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     self.deviceLabel = [self label:@"设备: —" bold:YES];
     self.findButton = [self button:@"搜索电视棒" action:@selector(onFind:)];
     self.scanButton = [self button:@"搜索电视台" action:@selector(onScan:)];
+    self.scanFreqButton = [self button:@"指定频点" action:@selector(onScanFrequency:)];
+    self.scanFreqButton.toolTip = @"只搜一个频点；结果不自动保存，需点「保存频道」合并";
     self.stopScanButton = [self button:@"停止搜索" action:@selector(onStopScan:)];
     self.saveButton = [self button:@"保存频道" action:@selector(onSave:)];
     self.playButton = [self button:@"播放" action:@selector(onPlay:)];
@@ -356,7 +361,7 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     [self.mainSplit setHoldingPriority:NSLayoutPriorityDefaultLow forSubviewAtIndex:0];
     [self.mainSplit setHoldingPriority:NSLayoutPriorityDefaultHigh forSubviewAtIndex:1];
 
-    NSStackView *top = [NSStackView stackViewWithViews:@[self.deviceLabel, self.findButton, self.scanButton, self.stopScanButton, self.saveButton]];
+    NSStackView *top = [NSStackView stackViewWithViews:@[self.deviceLabel, self.findButton, self.scanButton, self.scanFreqButton, self.stopScanButton, self.saveButton]];
     top.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     top.spacing = 8;
     top.translatesAutoresizingMaskIntoConstraints = NO;
@@ -657,6 +662,7 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
 - (void)onScan:(id)sender {
     if (self.scanner.isScanning) return;
     [self.player stop];
+    self.pendingUnsavedScanMerge = NO;
     self.displayMuxes = @[];
     self.flatChannelIndex = -1;
     [self reloadOutline];
@@ -666,6 +672,66 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     self.scanStatusLabel.stringValue = @"搜台状态: 全频带自 474 MHz 起…";
 }
 
+- (void)onScanFrequency:(id)sender {
+    if (self.scanner.isScanning) return;
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"指定频点搜台";
+    alert.informativeText = @"输入中心频率（MHz），例如 554。结果只更新列表，不会自动保存；确认后请点「保存频道」与已有结果合并。";
+    [alert addButtonWithTitle:@"开始搜台"];
+    [alert addButtonWithTitle:@"取消"];
+
+    NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 200, 24)];
+    input.placeholderString = @"474–858";
+    input.stringValue = @"";
+    alert.accessoryView = input;
+    [alert layout];
+    [[alert window] makeFirstResponder:input];
+
+    if ([alert runModal] != NSAlertFirstButtonReturn)
+        return;
+
+    NSString *raw = [input.stringValue stringByTrimmingCharactersInSet:
+                     [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    raw = [raw stringByReplacingOccurrencesOfString:@"," withString:@"."];
+    double mhz = raw.doubleValue;
+    if (mhz < 100.0 || mhz > 900.0) {
+        [self alert:@"请输入有效频率（约 474–858 MHz）"];
+        return;
+    }
+    /* Snap to nearest 8 MHz UHF center if within 1 MHz of a table entry. */
+    uint32_t freqHz = (uint32_t)(mhz * 1e6 + 0.5);
+    uint32_t bw = 8000000;
+    NSString *path = [[NSBundle mainBundle] pathForResource:@"Frequencies" ofType:@"json"];
+    NSData *data = path ? [NSData dataWithContentsOfFile:path] : nil;
+    if (data) {
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (json[@"bandwidth_hz"])
+            bw = [json[@"bandwidth_hz"] unsignedIntValue];
+        NSArray *table = json[@"frequencies_hz"];
+        uint32_t best = 0;
+        uint32_t bestDelta = UINT32_MAX;
+        for (NSNumber *n in table) {
+            uint32_t f = n.unsignedIntValue;
+            uint32_t d = (f > freqHz) ? (f - freqHz) : (freqHz - f);
+            if (d < bestDelta) { bestDelta = d; best = f; }
+        }
+        if (best > 0 && bestDelta <= 1000000)
+            freqHz = best;
+        (void)bw;
+    }
+
+    [self.player stop];
+    /* Keep existing list; only this mux will be added/replaced. */
+    self.pendingUnsavedScanMerge = YES;
+    [self appendUserLog:[NSString stringWithFormat:
+                         @"开始指定频点搜台：%.0f MHz（完成后需手动保存）",
+                         freqHz / 1e6]];
+    [self.scanner startScanAtFrequencyHz:freqHz];
+    self.scanStatusLabel.stringValue =
+        [NSString stringWithFormat:@"搜台状态: 指定 %.0f MHz…", freqHz / 1e6];
+}
+
 - (void)onStopScan:(id)sender {
     [self appendUserLog:@"已停止搜索"];
     [self appendDevLog:@"用户请求停止搜台（含预览中断）"];
@@ -673,8 +739,19 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
 }
 
 - (void)onSave:(id)sender {
-    [self.channelStore replaceAllMuxes:self.displayMuxes];
+    if (self.pendingUnsavedScanMerge) {
+        /* Merge displayed muxes into the persistent store by frequency. */
+        for (FrequencyMux *mux in self.displayMuxes)
+            [self.channelStore addOrUpdateMux:mux];
+        /* Also keep any store mux not currently shown (should not happen if we
+         * never cleared the list — refresh display from store after save). */
+    } else {
+        [self.channelStore replaceAllMuxes:self.displayMuxes];
+    }
     if ([self.channelStore save]) {
+        self.displayMuxes = self.channelStore.muxes;
+        self.pendingUnsavedScanMerge = NO;
+        [self reloadOutline];
         self.scanStatusLabel.stringValue =
             [NSString stringWithFormat:@"已保存 %lu 个频点 / %lu 个频道",
              (unsigned long)self.displayMuxes.count,
@@ -926,7 +1003,19 @@ objectValueForTableColumn:(NSTableColumn *)tableColumn
 
 - (void)scanner:(ChannelScanner *)scanner didFindMux:(FrequencyMux *)mux {
     NSMutableArray<FrequencyMux *> *m = [self.displayMuxes mutableCopy] ?: [NSMutableArray array];
-    [m addObject:mux];
+    NSUInteger idx = [m indexOfObjectPassingTest:^BOOL(FrequencyMux *obj, NSUInteger i, BOOL *stop) {
+        (void)i; (void)stop;
+        return obj.frequencyHz == mux.frequencyHz;
+    }];
+    if (idx == NSNotFound)
+        [m addObject:mux];
+    else
+        m[idx] = mux;
+    [m sortUsingComparator:^NSComparisonResult(FrequencyMux *a, FrequencyMux *b) {
+        if (a.frequencyHz < b.frequencyHz) return NSOrderedAscending;
+        if (a.frequencyHz > b.frequencyHz) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
     self.displayMuxes = m;
     [self reloadOutline];
     [self appendUserLog:[NSString stringWithFormat:@"找到频点 %@，共 %lu 个节目",
@@ -947,14 +1036,33 @@ objectValueForTableColumn:(NSTableColumn *)tableColumn
 }
 
 - (void)scannerDidFinish:(ChannelScanner *)scanner muxes:(NSArray<FrequencyMux *> *)allMuxes {
-    self.displayMuxes = allMuxes;
-    [self.channelStore replaceAllMuxes:allMuxes];
-    [self.channelStore save];
-    [self reloadOutline];
     self.progress.doubleValue = 1.0;
     NSUInteger chCount = 0;
     for (FrequencyMux *mux in allMuxes)
         chCount += mux.channelCount;
+
+    if (scanner.isSingleFrequencyScan) {
+        /* displayMuxes already updated in didFindMux; do not auto-save. */
+        self.pendingUnsavedScanMerge = YES;
+        [self reloadOutline];
+        if (allMuxes.count == 0) {
+            self.scanStatusLabel.stringValue = @"指定频点搜台完成：未找到节目（未保存）";
+        } else {
+            self.scanStatusLabel.stringValue =
+                [NSString stringWithFormat:
+                 @"指定频点完成：%lu 个节目（未保存，请点「保存频道」合并）",
+                 (unsigned long)chCount];
+        }
+        [self appendUserLog:self.scanStatusLabel.stringValue];
+        [self appendDevLog:@"single-freq scan finished — waiting for explicit save"];
+        return;
+    }
+
+    self.pendingUnsavedScanMerge = NO;
+    self.displayMuxes = allMuxes;
+    [self.channelStore replaceAllMuxes:allMuxes];
+    [self.channelStore save];
+    [self reloadOutline];
     self.scanStatusLabel.stringValue =
         [NSString stringWithFormat:@"搜台完成：%lu 个频点 / %lu 个频道（已自动保存）",
          (unsigned long)allMuxes.count, (unsigned long)chCount];

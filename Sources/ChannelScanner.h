@@ -28,6 +28,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, weak, nullable) id<ChannelScannerDelegate> delegate;
 @property (nonatomic, readonly, getter=isScanning) BOOL scanning;
+/// YES while a single-frequency scan is in progress (or last finished one).
+@property (nonatomic, readonly, getter=isSingleFrequencyScan) BOOL singleFrequencyScan;
 
 /// Soft-decode player used for brief A/V preview when a channel is found (optional).
 @property (nonatomic, weak, nullable) TSPlayer *previewPlayer;
@@ -37,7 +39,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL previewDuringScan;
 
 - (instancetype)initWithDeviceManager:(DeviceManager *)deviceManager;
+/// Full UHF band from Frequencies.json (474–858 MHz).
 - (void)startScan;
+/// Scan only one RF frequency (Hz). Results are reported via the same delegate.
+- (void)startScanAtFrequencyHz:(uint32_t)freqHz;
 - (void)stopScan;
 
 @end

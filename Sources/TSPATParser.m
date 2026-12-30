@@ -36,58 +36,66 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
     NSUInteger len = data.length;
 
     /*
-     * Score each phase 0..187 by sync density. Require a strong hit rate so a
-     * lucky 0x47 triple in noise cannot produce a huge “aligned” buffer with
-     * sync≈0% (that previously made diagnose look like TS when it was garbage).
+     * Score each phase 0..187 by sync density on several windows across the
+     * buffer. Early post-tune USB is often noise while real TS appears later;
+     * scoring only the first 512KB used to miss those muxes (aligned=0B).
      */
     NSUInteger bestPhase = NSNotFound;
     NSUInteger bestHits = 0;
-    NSUInteger bestProbes = 0;
-    NSUInteger sampleEnd = len;
-    if (sampleEnd > 512 * 1024)
-        sampleEnd = 512 * 1024;
+    NSUInteger bestWinStart = 0;
+    const NSUInteger winSize = 256 * 1024;
+    NSUInteger winStep = 128 * 1024;
+    if (winStep > len) winStep = len;
 
-    for (NSUInteger phase = 0; phase < 188; phase++) {
-        NSUInteger hits = 0;
-        NSUInteger probes = 0;
-        for (NSUInteger off = phase; off + 188 <= sampleEnd; off += 188) {
-            probes++;
-            if (bytes[off] == 0x47)
-                hits++;
+    for (NSUInteger winStart = 0; winStart + 188 * 16 <= len; ) {
+        NSUInteger sampleEnd = MIN(len, winStart + winSize);
+        for (NSUInteger phase = 0; phase < 188; phase++) {
+            NSUInteger hits = 0;
+            NSUInteger probes = 0;
+            for (NSUInteger off = winStart + phase; off + 188 <= sampleEnd; off += 188) {
+                probes++;
+                if (bytes[off] == 0x47)
+                    hits++;
+            }
+            if (probes < 8) continue;
+            /* ≥35% sync — real DTMB ≫85%; allow weak BER / late lock */
+            if (hits * 100 >= probes * 35 && hits > bestHits) {
+                bestHits = hits;
+                bestPhase = phase;
+                bestWinStart = winStart;
+            }
         }
-        if (probes < 8) continue;
-        /* ≥40% sync on sampled window — real DTMB TS is typically ≫85% */
-        if (hits * 5 >= probes * 2 && hits > bestHits) {
-            bestHits = hits;
-            bestProbes = probes;
-            bestPhase = phase;
-        }
+        if (winStart + winStep + 188 * 16 > len) break;
+        winStart += winStep;
+        /* Cap work on multi-MB captures */
+        if (winStart > 4 * 1024 * 1024) break;
     }
 
     if (bestPhase == NSNotFound) {
-        /* Find a sustained run (≥8 consecutive syncs), not a lone triple */
+        /* Sustained run: ≥6 of 8 consecutive syncs (tolerate 1–2 BER hits). */
         for (NSUInteger i = 0; i + 188 * 8 <= len; i++) {
-            int ok = 1;
+            int hits8 = 0;
             for (int k = 0; k < 8; k++) {
-                if (bytes[i + (NSUInteger)k * 188] != 0x47) { ok = 0; break; }
+                if (bytes[i + (NSUInteger)k * 188] == 0x47) hits8++;
             }
-            if (!ok) continue;
+            if (hits8 < 6) continue;
             NSUInteger start = i;
             NSUInteger usable = ((len - start) / 188) * 188;
-            /* Verify the emitted window stays mostly synced */
             NSUInteger hits = 0, pkts = 0;
             NSUInteger check = MIN(usable, (NSUInteger)64 * 1024);
             for (NSUInteger off = 0; off + 188 <= check; off += 188) {
                 pkts++;
                 if (bytes[start + off] == 0x47) hits++;
             }
-            if (pkts >= 8 && hits * 2 >= pkts)
+            if (pkts >= 8 && hits * 100 >= pkts * 35)
                 return [data subdataWithRange:NSMakeRange(start, usable)];
+            /* Skip ahead — dense search is O(n); jump a packet */
+            if (i + 188 < len) i += 187;
         }
         return [NSData data];
     }
 
-    NSUInteger start = bestPhase;
+    NSUInteger start = bestWinStart + bestPhase;
     while (start + 188 <= len && bytes[start] != 0x47)
         start += 188;
     if (start + 188 > len)
@@ -96,7 +104,7 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
     NSUInteger usable = ((len - start) / 188) * 188;
     if (usable < 188 * 8) return [NSData data];
 
-    /* Final gate: whole returned window must remain mostly synced */
+    /* Final gate: returned window must remain mostly synced */
     {
         NSUInteger hits = 0, pkts = 0;
         NSUInteger check = MIN(usable, (NSUInteger)256 * 1024);
@@ -104,10 +112,9 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
             pkts++;
             if (bytes[start + off] == 0x47) hits++;
         }
-        if (pkts < 8 || hits * 2 < pkts)
+        if (pkts < 8 || hits * 100 < pkts * 35)
             return [NSData data];
     }
-    (void)bestProbes;
     return [data subdataWithRange:NSMakeRange(start, usable)];
 }
 
@@ -617,22 +624,34 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
 
 #pragma mark - Public
 
-+ (BOOL)isLikelyMPEGTS:(NSData *)data {
-    if (data.length < 188 * 8) return NO;
-    /* Raw 0x47 density: random noise ≈256/64KB; real TS usually ≫400. */
-    {
-        const uint8_t *raw = data.bytes;
-        NSUInteger lim = MIN(data.length, (NSUInteger)64 * 1024);
-        NSUInteger c47 = 0;
-        for (NSUInteger i = 0; i < lim; i++)
-            if (raw[i] == 0x47) c47++;
-        /* Continuous MPEG-TS ≈348 sync markers/64KB (+payload 0x47 ≈600 total).
-         * Noise ≈256. 320 catches weak-but-real streams without accepting pure noise. */
-        if (c47 >= 320)
-            return YES;
++ (NSUInteger)rawSyncCount:(NSData *)data offset:(NSUInteger)off limit:(NSUInteger)limit {
+    if (!data || off >= data.length) return 0;
+    const uint8_t *raw = data.bytes;
+    NSUInteger end = MIN(data.length, off + limit);
+    NSUInteger c47 = 0;
+    for (NSUInteger i = off; i < end; i++)
+        if (raw[i] == 0x47) c47++;
+    return c47;
+}
+
++ (int)mpegTSQuality:(NSData *)data {
+    if (data.length < 188 * 16) return 0;
+
+    /* Check several 64KB windows — post-tune noise often fills the head. */
+    NSUInteger bestRaw = 0;
+    NSUInteger win = 64 * 1024;
+    for (NSUInteger off = 0; off + win / 2 <= data.length; off += win / 2) {
+        NSUInteger c = [self rawSyncCount:data offset:off limit:win];
+        if (c > bestRaw) bestRaw = c;
+        if (off > 2 * 1024 * 1024) break;
     }
+    /* Random ≈256/64KB; real TS ≫320. */
+    BOOL rawLooksLive = (bestRaw >= 320);
+
     NSData *aligned = [self resyncTSData:data];
-    if (aligned.length < 188 * 8) return NO;
+    if (aligned.length < 188 * 8)
+        return rawLooksLive ? 1 : 0;
+
     const uint8_t *b = aligned.bytes;
     NSUInteger pkts = 0, hits = 0, pid0 = 0;
     NSUInteger lim = MIN(aligned.length, (NSUInteger)256 * 1024);
@@ -643,10 +662,16 @@ static BOOL section_crc_ok(const uint8_t *s, NSUInteger total) {
         uint16_t pid = (uint16_t)(((b[off + 1] & 0x1F) << 8) | b[off + 2]);
         if (pid == 0) pid0++;
     }
-    /* Accept moderate BER (≥20% sync) or any PID0 sighting after resync. */
-    if (pkts == 0) return NO;
-    if (pid0 > 0) return YES;
-    return hits * 100 >= pkts * 20;
+    if (pkts == 0) return rawLooksLive ? 1 : 0;
+    if (pid0 > 0 || hits * 100 >= pkts * 50)
+        return 2;
+    if (hits * 100 >= pkts * 20 || rawLooksLive)
+        return 1;
+    return 0;
+}
+
++ (BOOL)isLikelyMPEGTS:(NSData *)data {
+    return [self mpegTSQuality:data] >= 1;
 }
 
 + (NSString *)diagnoseTSData:(NSData *)data {
