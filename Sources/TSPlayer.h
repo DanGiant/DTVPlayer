@@ -31,6 +31,8 @@ didUpdateServiceInfo:(NSDictionary<NSNumber *, NSDictionary *> *)info
 @property (nonatomic, strong, nullable, readonly) Channel *currentChannel;
 @property (nonatomic, readonly, getter=isRecording) BOOL recording;
 @property (nonatomic, strong, nullable, readonly) NSString *recordingPath;
+/// Linear gain 0…1 applied to AudioQueue (default 1). Safe to set while stopped.
+@property (nonatomic, assign) float volume;
 
 - (instancetype)initWithDeviceManager:(DeviceManager *)deviceManager;
 - (void)playChannel:(Channel *)channel;

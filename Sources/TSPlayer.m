@@ -208,6 +208,7 @@ static const double kAVSyncLateSec = 0.08;   /* drop if video behind master */
         _pcmCarry = [NSMutableData data];
         _avClock = [[PlaybackClock alloc] init];
         _recLock = [[NSLock alloc] init];
+        _volume = 1.f;
         _videoTimeBase = (AVRational){1, 90000};
         _audioTimeBase = (AVRational){1, 90000};
 #if LIBAVFORMAT_VERSION_MAJOR < 58
@@ -674,7 +675,7 @@ static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size) {
         b->mAudioDataByteSize = filled;
         AudioQueueEnqueueBuffer(_audioQueue, b, 0, NULL);
     }
-    AudioQueueSetParameter(_audioQueue, kAudioQueueParam_Volume, 1.0);
+    AudioQueueSetParameter(_audioQueue, kAudioQueueParam_Volume, _volume);
     OSStatus st = AudioQueueStart(_audioQueue, NULL);
     _audioRunning = (st == noErr);
     double ms = (_audioSampleRate > 0 && _audioChannels > 0)
@@ -857,6 +858,14 @@ static void audioQueueCallback(void *user, AudioQueueRef q, AudioQueueBufferRef 
     [_pcmLock unlock];
     if (!_audioRunning)
         [self startAudioQueueIfReady:NO];
+}
+
+- (void)setVolume:(float)volume {
+    if (volume < 0.f) volume = 0.f;
+    if (volume > 1.f) volume = 1.f;
+    _volume = volume;
+    if (_audioQueue)
+        AudioQueueSetParameter(_audioQueue, kAudioQueueParam_Volume, _volume);
 }
 
 - (void)teardownAudio {

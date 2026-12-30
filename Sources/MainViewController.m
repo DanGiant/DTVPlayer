@@ -31,6 +31,8 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
 @property (nonatomic, strong) NSButton *recordButton;
 @property (nonatomic, strong) NSButton *prevButton;
 @property (nonatomic, strong) NSButton *nextButton;
+@property (nonatomic, strong) NSTextField *volumeLabel;
+@property (nonatomic, strong) NSSlider *volumeSlider;
 @property (nonatomic, strong) NSButton *clearLogButton;
 @property (nonatomic, strong) NSSegmentedControl *logModeControl;
 @property (nonatomic, strong) NSProgressIndicator *progress;
@@ -95,6 +97,7 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     [self reloadOutline];
     [self updateLogChrome];
     [self updateRecordButton];
+    [self updateVolumeControls];
     [self appendUserLog:@"就绪。选择频道后即可播放。"];
     [self appendDevLog:@"开发日志已启用时可查看搜台/播放管线细节（USB、TS、demux、解码错误等）。"];
     [self.deviceManager findDevice];
@@ -132,6 +135,17 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     self.recordButton.toolTip = @"录制当前节目 MPEG-TS 到 ~/Downloads/DTVPlayer/";
     self.prevButton = [self button:@"上一台" action:@selector(onPrev:)];
     self.nextButton = [self button:@"下一台" action:@selector(onNext:)];
+    self.volumeLabel = [self label:@"音量" bold:NO];
+    self.volumeSlider = [[NSSlider alloc] initWithFrame:NSZeroRect];
+    self.volumeSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    self.volumeSlider.minValue = 0.0;
+    self.volumeSlider.maxValue = 1.0;
+    self.volumeSlider.doubleValue = 1.0;
+    self.volumeSlider.continuous = YES;
+    self.volumeSlider.target = self;
+    self.volumeSlider.action = @selector(onVolumeChanged:);
+    self.volumeSlider.toolTip = @"播放音量（仅播放电视/广播时可用）";
+    [self.volumeSlider.widthAnchor constraintEqualToConstant:120].active = YES;
     self.clearLogButton = [self button:@"清空日志" action:@selector(onClearLog:)];
     self.logModeControl = [NSSegmentedControl segmentedControlWithLabels:@[@"用户", @"开发"]
                                                             trackingMode:NSSegmentSwitchTrackingSelectOne
@@ -284,9 +298,12 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     [self.mediaSplit setHoldingPriority:NSLayoutPriorityDefaultHigh forSubviewAtIndex:0];
     [self.mediaSplit setHoldingPriority:NSLayoutPriorityDefaultLow forSubviewAtIndex:1];
 
-    NSStackView *playRow = [NSStackView stackViewWithViews:@[self.prevButton, self.playButton, self.stopPlayButton, self.recordButton, self.nextButton, self.playerStatusLabel]];
+    NSStackView *playRow = [NSStackView stackViewWithViews:@[
+        self.prevButton, self.playButton, self.stopPlayButton, self.recordButton, self.nextButton,
+        self.volumeLabel, self.volumeSlider, self.playerStatusLabel]];
     playRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     playRow.spacing = 8;
+    playRow.alignment = NSLayoutAttributeCenterY;
     playRow.translatesAutoresizingMaskIntoConstraints = NO;
 
     NSView *upperPane = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -807,6 +824,18 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     self.recordButton.enabled = self.player.isPlaying || rec;
 }
 
+- (void)updateVolumeControls {
+    BOOL on = self.player.isPlaying;
+    self.volumeSlider.enabled = on;
+    self.volumeLabel.enabled = on;
+    self.volumeSlider.doubleValue = self.player.volume;
+}
+
+- (void)onVolumeChanged:(id)sender {
+    (void)sender;
+    self.player.volume = (float)self.volumeSlider.doubleValue;
+}
+
 - (void)videoViewDidRequestStop:(VideoView *)view {
     (void)view;
     [self onStopPlay:nil];
@@ -1095,6 +1124,7 @@ objectValueForTableColumn:(NSTableColumn *)tableColumn
 - (void)player:(TSPlayer *)player didChangePlaying:(BOOL)playing {
     [self updateMediaPane];
     [self updateRecordButton];
+    [self updateVolumeControls];
     if (self.scanner.isScanning) {
         self.playerStatusLabel.stringValue = playing ? @"播放: 搜台预览中" : @"播放: 预览结束，继续搜台";
         [self appendDevLog:playing ? @"preview session start" : @"preview session end"];
