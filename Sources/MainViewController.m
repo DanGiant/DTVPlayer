@@ -64,6 +64,8 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
 @property (nonatomic, assign) BOOL applyingSplitLayout;
 /** While video is fullscreen (or restoring), ignore split resize → don't clobber prefs. */
 @property (nonatomic, assign) BOOL layoutFrozenForFullscreen;
+/** Window whose geometry notifications we currently observe. */
+@property (nonatomic, weak) NSWindow *geometryObservedWindow;
 
 @end
 
@@ -507,7 +509,72 @@ static NSString * const kUDLogPaneHeight = @"DTVPlayer.logPaneHeight";
     (void)notification;
     if (!self.applyingSplitLayout && !self.layoutFrozenForFullscreen)
         [self persistLayoutPreferences];
+    [self refreshVideoLayoutIfPlaying:NO];
+}
+
+#pragma mark - Window geometry → video layout
+
+- (void)installWindowGeometryObservers {
+    NSWindow *w = self.view.window;
+    if (!w || w == self.geometryObservedWindow)
+        return;
+    [self uninstallWindowGeometryObservers];
+    self.geometryObservedWindow = w;
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserver:self
+           selector:@selector(onMainWindowDidResize:)
+               name:NSWindowDidResizeNotification
+             object:w];
+    [nc addObserver:self
+           selector:@selector(onMainWindowDidMove:)
+               name:NSWindowDidMoveNotification
+             object:w];
+    [nc addObserver:self
+           selector:@selector(onMainWindowBackingChanged:)
+               name:NSWindowDidChangeBackingPropertiesNotification
+             object:w];
+}
+
+- (void)uninstallWindowGeometryObservers {
+    NSWindow *w = self.geometryObservedWindow;
+    if (!w)
+        return;
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc removeObserver:self name:NSWindowDidResizeNotification object:w];
+    [nc removeObserver:self name:NSWindowDidMoveNotification object:w];
+    [nc removeObserver:self name:NSWindowDidChangeBackingPropertiesNotification object:w];
+    self.geometryObservedWindow = nil;
+}
+
+/** Keep list/log fixed and re-letterbox video while the main window is resized. */
+- (void)onMainWindowDidResize:(NSNotification *)note {
+    (void)note;
+    if (self.layoutFrozenForFullscreen)
+        return;
+    [self applyPreferredSplitPositions];
+    [self refreshVideoLayoutIfPlaying:YES];
+}
+
+/** Dragging the window (esp. across screens) — refresh video placement. */
+- (void)onMainWindowDidMove:(NSNotification *)note {
+    (void)note;
+    if (self.layoutFrozenForFullscreen)
+        return;
+    [self refreshVideoLayoutIfPlaying:YES];
+}
+
+- (void)onMainWindowBackingChanged:(NSNotification *)note {
+    (void)note;
+    [self refreshVideoLayoutIfPlaying:YES];
+}
+
+- (void)refreshVideoLayoutIfPlaying:(BOOL)immediate {
+    if (self.videoView.hidden)
+        return;
+    [self.mediaHost layoutSubtreeIfNeeded];
     [self.videoView setNeedsDisplay:YES];
+    if (immediate)
+        [self.videoView displayIfNeeded];
 }
 
 #pragma mark - Helpers
@@ -999,6 +1066,12 @@ objectValueForTableColumn:(NSTableColumn *)tableColumn
     [super viewDidAppear];
     self.outlineView.target = self;
     self.outlineView.doubleAction = @selector(onPlay:);
+    [self installWindowGeometryObservers];
+}
+
+- (void)viewWillDisappear {
+    [self uninstallWindowGeometryObservers];
+    [super viewWillDisappear];
 }
 
 #pragma mark - Delegates

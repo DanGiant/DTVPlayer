@@ -24,6 +24,9 @@ typedef NS_ENUM(NSInteger, VideoAspectMode) {
     if (self) {
         self.wantsLayer = YES;
         self.layer.backgroundColor = NSColor.blackColor.CGColor;
+        /* Live-resize must re-letterbox; default layer policy stretches a snapshot. */
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+        self.layer.needsDisplayOnBoundsChange = YES;
         [self setPostsFrameChangedNotifications:YES];
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(onFrameChanged:)
@@ -59,6 +62,16 @@ typedef NS_ENUM(NSInteger, VideoAspectMode) {
 
 - (void)layout {
     [super layout];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)viewDidEndLiveResize {
+    [super viewDidEndLiveResize];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
     [self setNeedsDisplay:YES];
 }
 
